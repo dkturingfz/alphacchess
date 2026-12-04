@@ -79,6 +79,13 @@ class UciEngine:
         self.send("ucinewgame")
         self.sync()
 
+    def search(self, fen: str, moves: Sequence[str], go: str) -> List[str]:
+        """Run ``go`` on a position; returns every output line up to and including bestmove."""
+        cmd = f"position fen {fen}" + (" moves " + " ".join(moves) if moves else "")
+        self.send(cmd)
+        self.send(f"go {go}")
+        return self.read_until("bestmove")
+
     def best_move(self, fen: str, moves: Sequence[str], go: str) -> tuple[str, str]:
         """Returns (bestmove, last info line)."""
         cmd = f"position fen {fen}" + (" moves " + " ".join(moves) if moves else "")
@@ -125,6 +132,16 @@ class Referee:
 
     def reason(self) -> str:
         return self.p.terminal_reason()
+
+    def fen(self) -> str:
+        """Board + side to move (also used as the repetition key)."""
+        return self.p.to_fen()
+
+    def rule60(self) -> int:
+        return int(self.p.rule60)
+
+    def in_check(self) -> bool:
+        return bool(self.p.in_check() if self.kind == "xq_core" else self.p._is_in_check(self.p.current_player()))
 
     def red_return(self) -> float:
         return float(self.p.returns()[0])

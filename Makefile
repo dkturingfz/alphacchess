@@ -5,7 +5,7 @@ validate: validate-fen-assets
 validate-fen-assets:
 	python scripts/check_fen_assets.py
 
-.PHONY: rust-test rust-python crosscheck-rust selfplay-smoke xq-uci match-pikafish onnx-test xq-uci-onnx
+.PHONY: rust-test rust-python crosscheck-rust selfplay-smoke xq-uci match-pikafish onnx-test xq-uci-onnx distill-smoke
 
 # Rust core: unit/integration tests (incl. perft(4) in release)
 rust-test:
@@ -38,6 +38,11 @@ ORT_DYLIB_PATH ?= $(shell python scripts/ort_dylib_path.py 2>/dev/null)
 onnx-test:
 	python scripts/make_test_onnx_model.py --out rust/target/onnx_test
 	cd rust && ORT_DYLIB_PATH="$(ORT_DYLIB_PATH)" cargo test -p xq-nn --features onnx
+
+# Distillation data smoke run with Pikafish as teacher (needs PIKAFISH_PATH); see docs/distill_data.md
+distill-smoke:
+	python scripts/gen_distill_data.py --out rust/target/distill_smoke --overwrite --games 4 --workers 2 --max-plies 80
+	python -c "from alphacchess.distill_loader import DistillDataset as D; print(D('rust/target/distill_smoke').stats())"
 
 # UCI engine with the ONNX backend
 xq-uci-onnx:
