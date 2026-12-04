@@ -65,3 +65,20 @@ Python 全量测试：77 项通过，1 项跳过（需要 `PIKAFISH_PATH`）。
 | `random_mlp(hidden=32)` | 约 9,500 | 时间主要花在 CPU 上的 MLP（8100×32 的策略层） |
 
 真实网络放到 GPU 上之后，瓶颈会在网络推理，单线程搜索开销暂时不是问题。多线程、树复用、Dirichlet 噪声、WDL/MLH 头等，要等性能剖析之后再做（AGENTS 第 7 条）。
+
+## xq-uci v0.1：与皮卡鱼对局（2026-12-04）
+
+- `xq-uci`：UCI 引擎前端，着法和 FEN 格式与皮卡鱼一致。搜索跑在工作线程里，搜索期间也能响应 `stop` 和 `isready`。
+- `scripts/match_uci.py` + `alphacchess/uci_match.py`：两个 UCI 引擎对局，由我们的规则核心当裁判，规则为 `v2_pikafish_compat`。
+
+| # | 验收标准 | 结果 |
+|---|---|---|
+| 1 | UCI 握手；`position` 支持 `startpos`、`fen` 和 `moves`；`go` 支持 `nodes`、`movetime`、`infinite`，以及 `stop`；返回合法着法；能找到一步杀；终局局面返回 `bestmove (none)` | 通过（`cargo test -p xq-uci`，4 项） |
+| 2 | 能和皮卡鱼完整对局；非法着法判负；裁判判"无着可走"的终局，皮卡鱼在该局面也给不出着法 | 通过（`tests/test_uci_match.py`，5 项） |
+
+开发用对局（不是里程碑 benchmark）：xq-uci 用随机网络，每步 800 次模拟；皮卡鱼 `depth 1`。10 个随机开局，每个开局双方各执红黑一次，共 20 局。结果是 1 胜 0 和 19 负，这在预期之中，因为网络还没训练。
+
+- 19 局输在被将死，对局长度 9 到 70 步（ply）。每局终局局面皮卡鱼的 `bestmove` 都是 `(none)`。
+- 唯一一胜是皮卡鱼长将判负，Python 参照实现给出同样结论。皮卡鱼自己在 depth 10 时把它在那一步走的着法评为 `mate -1`，会避开；depth 1 时看不到第 3 次重复。也就是说，裁判结论与皮卡鱼自身的规则一致，这一胜只是因为皮卡鱼搜索太浅。
+
+用的皮卡鱼版本：`Pikafish dev-20261202-9a3bab4f`，Threads 1，Hash 16。

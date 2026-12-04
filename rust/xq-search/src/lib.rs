@@ -18,6 +18,7 @@
 //!   TODO(tree-reuse): re-judge cached repetition verdicts when the root moves).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use xq_core::{decode_action, Position, Reason, NUM_ACTIONS};
@@ -131,7 +132,19 @@ pub struct SearchResult {
     /// Root value for the side to move (evaluator's view, refined by search).
     pub root_q: f32,
     pub children: Vec<ChildStats>,
+    /// Principal variation: most-visited path from the root.
+    pub pv: Vec<u16>,
     pub stats: SearchStats,
+}
+
+/// When to stop a search. The search stops at the first limit reached; checks of the
+/// deadline and the stop flag happen between minibatches.
+#[derive(Default)]
+pub struct Limits<'a> {
+    /// Root playouts (`None` = unbounded; then a deadline or stop flag is required).
+    pub visits: Option<u32>,
+    pub deadline: Option<Instant>,
+    pub stop: Option<&'a AtomicBool>,
 }
 
 /// One search tree rooted at a position (its game history is kept for rule judgement).
@@ -281,6 +294,22 @@ impl Search {
 
     /// Run until the root has `visits` completed playouts.
     pub fn run(&mut self, evaluator: &mut dyn Evaluator, visits: u32) -> SearchResult {
+        self.run_limited(
+            evaluator,
+            &Limits {
+                visits: Some(visits),
+                ..Limits::default()
+            },
+        )
+    }
+
+    /// Search until a limit in `limits` is reached.
+    pub fn run_limited(&mut self, evaluator: &mut dyn Evaluator, limits: &Limits) -> SearchResult {
+        assert!(
+            limits.visits.is_some() || limits.deadline.is_some() || limits.stop.is_some(),
+            "unbounded search"
+        );
+        let visits = limits.visits.unwrap_or(u32::MAX - 1);
         let t0 = Instant::now();
         if self.root_pos.outcome().is_some() {
             return self.result(t0);
@@ -291,6 +320,15 @@ impl Search {
         };
         let mut path = Vec::new();
         while self.nodes[0].n < visits {
+            // Always finish at least the root evaluation so a best move exists.
+            if self.nodes[0].n > 1 {
+                if limits.stop.is_some_and(|f| f.load(Ordering::Relaxed)) {
+                    break;
+                }
+                if limits.deadline.is_some_and(|d| Instant::now() >= d) {
+                    break;
+                }
+            }
             let mut leaves: Vec<Leaf> = Vec::new();
             let mut collisions = 0;
             // Pending leaves count toward the budget, so the root ends with exactly `visits`.
@@ -359,6 +397,27 @@ impl Search {
         self.result(t0)
     }
 
+    fn pv(&self) -> Vec<u16> {
+        let mut pv = Vec::new();
+        let mut idx = 0u32;
+        loop {
+            let best = self
+                .children(idx)
+                .filter(|&ci| self.nodes[ci].n > 0)
+                .max_by(|&a, &b| {
+                    let (x, y) = (&self.nodes[a], &self.nodes[b]);
+                    x.n.cmp(&y.n).then(x.prior.total_cmp(&y.prior))
+                });
+            match best {
+                Some(ci) => {
+                    pv.push(self.nodes[ci].action);
+                    idx = ci as u32;
+                }
+                None => return pv,
+            }
+        }
+    }
+
     fn result(&mut self, t0: Instant) -> SearchResult {
         self.stats.nodes = self.nodes.len();
         self.stats.elapsed_s += t0.elapsed().as_secs_f64();
@@ -378,8 +437,10 @@ impl Search {
             .iter()
             .max_by(|a, b| a.visits.cmp(&b.visits).then(a.prior.total_cmp(&b.prior)))
             .map(|c| c.action);
+        let pv = self.pv();
         SearchResult {
             best_action,
+            pv,
             root_q: self.root_q_estimate(),
             children,
             stats: self.stats.clone(),

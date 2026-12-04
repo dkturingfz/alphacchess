@@ -1,0 +1,16 @@
+[package]
+name = "xq-uci"
+version = "0.1.0"
+edition = "2021"
+description = "UCI front end for the Xiangqi MCTS engine (Pikafish-compatible move/FEN format)"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "xq-uci"
+path = "src/main.rs"
+
+[dependencies]
+xq-core = { path = "../xq-core" }
+xq-nn = { path = "../xq-nn" }
+xq-search = { path = "../xq-search" }

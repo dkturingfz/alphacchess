@@ -9,7 +9,7 @@ Cargo workspace for the native engine (做法 B: Rust, Lc0-style architecture; s
 | `xq-core` | v0.1 | board, move generation, make/unmake, Zobrist keys, rules v2 (perpetual check/chase, repetition, rule 60, insufficient material) incl. search-time (`ply`-aware) judgement, `v1_15planes` encoder, perft, PyO3 bindings |
 | `xq-nn` | v0.1 | `Evaluator` trait (batched policy logits over 8100 actions + side-to-move value); `UniformEvaluator`; `RandomMlp` (seeded, untrained stand-in network) |
 | `xq-search` | v0.1 | single-threaded PUCT MCTS (Lc0 defaults), minibatch gathering with collisions, in-tree rule judgement, self-play example |
-| `xq-uci` | planned | see `docs/lc0_audit.md` §5 |
+| `xq-uci` | v0.1 | UCI engine binary (Pikafish dialect: `position startpos/fen ... moves`, ICCS-style moves; `go nodes/movetime/wtime.../infinite`, `stop`); options `Visits`, `Evaluator`, `Seed`, `Hidden`, `MiniBatch` |
 
 ## Build and test
 
@@ -18,6 +18,8 @@ make rust-test        # cargo test (+ perft(4) in release)
 make rust-python      # build + install the extension -> `import xq_core`
 make crosscheck-rust  # Rust vs Python reference in lockstep (+ perft vs Pikafish if PIKAFISH_PATH is set)
 make selfplay-smoke   # random net -> MCTS -> self-play games -> rust/target/selfplay_smoke.jsonl
+make xq-uci           # UCI engine -> rust/target/release/xq-uci
+make match-pikafish   # xq-uci vs Pikafish (PIKAFISH_PATH), scripts/match_uci.py
 ```
 
 Perft from the command line:
@@ -68,6 +70,25 @@ FEN accepts the optional Pikafish/UCI fields `<board> <side> - - <rule60> <fullm
   repetition verdicts when the root moves).
 - Not yet: multithreading, Dirichlet noise, WDL/MLH heads, smart pruning, time management.
 
+## Playing Pikafish
+
+`scripts/match_uci.py` plays two UCI engines against each other (default: xq-uci vs
+`$PIKAFISH_PATH`), each seeded random opening twice with colours swapped, and refereed by
+our rules core (`xq_core`, or `--referee python`). Benchmark-v1 semantics: no resignation,
+no adjudication, `--max-plies` -> draw; illegal move or crash -> loss. Output: JSON report
+with version metadata, engine names, go limits, options, seed, W/D/L, Elo estimate and
+(with `--out`) every game.
+
+```bash
+python scripts/match_uci.py --pairs 10 --a-go "nodes 800" --b-go "depth 1" --out match.json
+```
+
+This is a development tool. Milestone strength claims still go through a versioned
+benchmark config (`docs/benchmark_protocol.md`); `configs/benchmark_pikafish_v1.yaml` is
+UCCI/depth-only and would need a new version for xq-uci (visit budget for our side).
+
+Pikafish has no Elo-limiting option; its strength is limited with `go depth` / `go nodes`.
+
 ## Acceptance criteria
 
 xq-core v0.1:
@@ -84,5 +105,11 @@ xq-search v0.1:
    occurrence inside the tree; a 2-fold crossing the root is not terminal).
 3. A full self-play game with the random network runs to a terminal verdict; game records
    replayed through the Python reference give the same final verdict.
+
+xq-uci v0.1:
+1. UCI handshake, `position startpos|fen ... moves`, `go nodes|movetime|infinite` + `stop`,
+   legal best move, mate found, `bestmove (none)` on a terminal root (`cargo test -p xq-uci`).
+2. Matches against Pikafish run end to end; an illegal move loses; when the referee ends a
+   game by checkmate, Pikafish also has no move (`tests/test_uci_match.py`).
 
 Results of the validation runs are recorded in `docs/xq_core_validation.md`.

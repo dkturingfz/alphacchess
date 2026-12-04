@@ -1,0 +1,276 @@
+//! UCI engine front end (Pikafish dialect: `position startpos|fen <fen> [moves ...]`,
+//! ICCS-style moves such as `h2e2`, `go nodes|movetime|wtime/btime/winc/binc|infinite`).
+//!
+//! Options:
+//!   Visits     default playouts per move when `go` gives no limit (also caps timed searches)
+//!   Evaluator  random_mlp | uniform  (an ONNX backend will be added here)
+//!   Seed, Hidden, MiniBatch   random_mlp parameters / search minibatch size
+//!
+//! The search runs on a worker thread so `stop` and `isready` are answered while searching.
+
+use std::io::{self, BufRead, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use xq_core::{decode_action, iccs_to_move, move_to_iccs, Position, RulesVersion, START_FEN};
+use xq_nn::{Evaluator, RandomMlp, UniformEvaluator};
+use xq_search::{Limits, Search, SearchParams, SearchResult};
+
+const NAME: &str = concat!("xq-uci ", env!("CARGO_PKG_VERSION"));
+
+struct Options {
+    visits: u32,
+    evaluator: String,
+    seed: u64,
+    hidden: usize,
+    minibatch: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            visits: 800,
+            evaluator: "random_mlp".into(),
+            seed: 0,
+            hidden: 32,
+            minibatch: 16,
+        }
+    }
+}
+
+type SharedEval = Arc<Mutex<Box<dyn Evaluator + Send>>>;
+
+fn make_evaluator(o: &Options) -> Result<Box<dyn Evaluator + Send>, String> {
+    match o.evaluator.as_str() {
+        "random_mlp" => Ok(Box::new(RandomMlp::new(o.seed, o.hidden, o.minibatch))),
+        "uniform" => Ok(Box::new(UniformEvaluator)),
+        other => Err(format!("unknown Evaluator {other}")),
+    }
+}
+
+fn out(line: &str) {
+    let mut so = io::stdout().lock();
+    let _ = writeln!(so, "{line}");
+    let _ = so.flush();
+}
+
+/// Lc0's Q -> centipawn mapping.
+fn q_to_cp(q: f32) -> i32 {
+    (90.0 * (1.563_754_2 * q.clamp(-0.999, 0.999)).tan()).round() as i32
+}
+
+fn iccs(a: u16) -> String {
+    let (f, t) = decode_action(a);
+    move_to_iccs(f, t)
+}
+
+/// `position startpos|fen <fen...> [moves m1 m2 ...]`
+fn parse_position(args: &[&str]) -> Result<Position, String> {
+    let moves_at = args
+        .iter()
+        .position(|&t| t == "moves")
+        .unwrap_or(args.len());
+    let mut pos = match args.first() {
+        Some(&"startpos") => Position::from_fen(START_FEN, RulesVersion::V2)?,
+        Some(&"fen") => Position::from_fen(&args[1..moves_at].join(" "), RulesVersion::V2)?,
+        _ => return Err("position: expected startpos or fen".into()),
+    };
+    for m in args.iter().skip(moves_at + 1) {
+        let (f, t) = iccs_to_move(m).ok_or_else(|| format!("bad move {m}"))?;
+        if !pos.is_legal(f, t) {
+            return Err(format!("illegal move {m} in position command"));
+        }
+        pos.make_move(f, t);
+    }
+    Ok(pos)
+}
+
+struct GoLimits {
+    visits: Option<u32>,
+    movetime: Option<Duration>,
+    infinite: bool,
+}
+
+fn parse_go(args: &[&str], pos: &Position, default_visits: u32) -> GoLimits {
+    let mut g = GoLimits {
+        visits: None,
+        movetime: None,
+        infinite: false,
+    };
+    let (mut wtime, mut btime, mut winc, mut binc, mut movestogo) = (None, None, 0u64, 0u64, None);
+    let mut it = args.iter();
+    let num = |v: Option<&&str>| v.and_then(|s| s.parse::<u64>().ok());
+    while let Some(&k) = it.next() {
+        match k {
+            "nodes" => g.visits = num(it.next()).map(|n| n.clamp(1, u32::MAX as u64 - 1) as u32),
+            "movetime" => g.movetime = num(it.next()).map(Duration::from_millis),
+            "wtime" => wtime = num(it.next()),
+            "btime" => btime = num(it.next()),
+            "winc" => winc = num(it.next()).unwrap_or(0),
+            "binc" => binc = num(it.next()).unwrap_or(0),
+            "movestogo" => movestogo = num(it.next()),
+            "infinite" => g.infinite = true,
+            "depth" | "mate" => {
+                it.next(); // not meaningful for MCTS: fall back to the default visit budget
+            }
+            _ => {}
+        }
+    }
+    let red = pos.side_to_move() == xq_core::Color::Red;
+    let (time, inc) = if red { (wtime, winc) } else { (btime, binc) };
+    if g.movetime.is_none() {
+        if let Some(t) = time {
+            // Simple time management: an even share of the remaining time plus most of the
+            // increment, minus a safety margin.
+            let share = t / movestogo.unwrap_or(30).max(1) + inc * 3 / 4;
+            let ms = share.min(t.saturating_sub(50)).max(10);
+            g.movetime = Some(Duration::from_millis(ms));
+        }
+    }
+    if g.visits.is_none() && g.movetime.is_none() && !g.infinite {
+        g.visits = Some(default_visits);
+    }
+    g
+}
+
+fn report(r: &SearchResult) {
+    let s = &r.stats;
+    let ms = (s.elapsed_s * 1000.0) as u64;
+    let nps = (s.playouts as f64 / s.elapsed_s.max(1e-9)) as u64;
+    let pv: Vec<String> = r.pv.iter().map(|&a| iccs(a)).collect();
+    out(&format!(
+        "info depth {} seldepth {} score cp {} nodes {} nps {} time {} pv {}",
+        r.pv.len().max(1),
+        s.max_depth,
+        q_to_cp(r.root_q),
+        s.playouts,
+        nps,
+        ms,
+        pv.join(" ")
+    ));
+}
+
+fn main() {
+    let mut opts = Options::default();
+    let mut evaluator: SharedEval = Arc::new(Mutex::new(make_evaluator(&opts).unwrap()));
+    let mut eval_dirty = false;
+    let mut pos = Position::startpos(RulesVersion::V2);
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut worker: Option<JoinHandle<()>> = None;
+    let wait = |w: &mut Option<JoinHandle<()>>| {
+        if let Some(h) = w.take() {
+            let _ = h.join();
+        }
+    };
+
+    for line in io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        let Some(&cmd) = toks.first() else { continue };
+        match cmd {
+            "uci" => {
+                out(&format!("id name {NAME}"));
+                out("id author alphacchess");
+                out(&format!(
+                    "option name Visits type spin default {} min 1 max 100000000",
+                    opts.visits
+                ));
+                out("option name Evaluator type combo default random_mlp var random_mlp var uniform");
+                out("option name Seed type spin default 0 min 0 max 2147483647");
+                out("option name Hidden type spin default 32 min 1 max 4096");
+                out("option name MiniBatch type spin default 16 min 1 max 4096");
+                out("uciok");
+            }
+            "isready" => out("readyok"),
+            "setoption" => {
+                // setoption name <id> value <x>
+                let name_at = toks.iter().position(|&t| t == "name");
+                let value_at = toks.iter().position(|&t| t == "value");
+                if let (Some(n), Some(v)) = (name_at, value_at) {
+                    let name = toks[n + 1..v].join(" ").to_ascii_lowercase();
+                    let value = toks[v + 1..].join(" ");
+                    let ok = match name.as_str() {
+                        "visits" => value.parse().map(|x| opts.visits = x).is_ok(),
+                        "evaluator" => {
+                            opts.evaluator = value.clone();
+                            true
+                        }
+                        "seed" => value.parse().map(|x| opts.seed = x).is_ok(),
+                        "hidden" => value.parse().map(|x| opts.hidden = x).is_ok(),
+                        "minibatch" => value.parse().map(|x| opts.minibatch = x).is_ok(),
+                        _ => {
+                            out(&format!("info string unknown option {name}"));
+                            false
+                        }
+                    };
+                    if ok && name != "visits" {
+                        eval_dirty = true;
+                    }
+                }
+            }
+            "ucinewgame" => {
+                wait(&mut worker);
+                pos = Position::startpos(RulesVersion::V2);
+            }
+            "position" => {
+                wait(&mut worker);
+                match parse_position(&toks[1..]) {
+                    Ok(p) => pos = p,
+                    Err(e) => out(&format!("info string error: {e}")),
+                }
+            }
+            "go" => {
+                wait(&mut worker);
+                if eval_dirty {
+                    match make_evaluator(&opts) {
+                        Ok(e) => evaluator = Arc::new(Mutex::new(e)),
+                        Err(e) => out(&format!("info string error: {e}")),
+                    }
+                    eval_dirty = false;
+                }
+                let g = parse_go(&toks[1..], &pos, opts.visits);
+                stop.store(false, Ordering::Relaxed);
+                let (root, ev, stop2) = (pos.clone(), evaluator.clone(), stop.clone());
+                let params = SearchParams {
+                    minibatch_size: opts.minibatch,
+                    ..SearchParams::default()
+                };
+                worker = Some(std::thread::spawn(move || {
+                    if root.outcome().is_some() || root.legal_actions().is_empty() {
+                        out("info string root position is terminal");
+                        out("bestmove (none)");
+                        return;
+                    }
+                    let deadline = g.movetime.map(|d| Instant::now() + d);
+                    let limits = Limits {
+                        visits: g.visits,
+                        deadline,
+                        stop: Some(&stop2),
+                    };
+                    let mut ev = ev.lock().unwrap();
+                    let r = Search::new(&root, params).run_limited(ev.as_mut(), &limits);
+                    report(&r);
+                    match r.best_action {
+                        Some(a) => out(&format!("bestmove {}", iccs(a))),
+                        None => out("bestmove (none)"),
+                    }
+                }));
+            }
+            "stop" => {
+                stop.store(true, Ordering::Relaxed);
+                wait(&mut worker);
+            }
+            "quit" => {
+                stop.store(true, Ordering::Relaxed);
+                wait(&mut worker);
+                break;
+            }
+            "d" => out(&format!("info string fen {}", pos.to_fen())),
+            _ => out(&format!("info string unknown command {cmd}")),
+        }
+    }
+    stop.store(true, Ordering::Relaxed);
+    wait(&mut worker);
+}

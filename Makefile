@@ -5,7 +5,7 @@ validate: validate-fen-assets
 validate-fen-assets:
 	python scripts/check_fen_assets.py
 
-.PHONY: rust-test rust-python crosscheck-rust selfplay-smoke
+.PHONY: rust-test rust-python crosscheck-rust selfplay-smoke xq-uci match-pikafish
 
 # Rust core: unit/integration tests (incl. perft(4) in release)
 rust-test:
@@ -23,3 +23,11 @@ crosscheck-rust:
 # End-to-end smoke: random network -> MCTS (in-tree rule judgement) -> self-play JSONL
 selfplay-smoke:
 	cd rust && cargo run --release -p xq-search --example selfplay -- --games 2 --visits 200 --out target/selfplay_smoke.jsonl
+
+# UCI engine binary -> rust/target/release/xq-uci
+xq-uci:
+	cd rust && cargo build --release -p xq-uci
+
+# Development match vs Pikafish (needs PIKAFISH_PATH); not a milestone benchmark
+match-pikafish: xq-uci
+	python scripts/match_uci.py --pairs 5 --a-go "nodes 800" --b-go "depth 1"
