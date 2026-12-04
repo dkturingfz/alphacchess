@@ -183,6 +183,6 @@ It must never become a hard dependency for the main RL path.
 - `action_encoding_version: v1_8100_from_to`
 - `observation_encoding_version: v1_15planes`
 - `dataset_schema_version: v1`
-- `rules_version: v1_python_rules`**
+- `rules_version: v2_pikafish_compat` (`v1_python_rules` remains selectable via `XiangqiGame(rules_version=...)`)
 
 Current priority after Phase 2.1 is profiling, benchmark preparation, and stricter pure-RL readiness gating before returning to deferred style-constrained phases.
