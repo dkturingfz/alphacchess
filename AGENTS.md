@@ -35,7 +35,11 @@ It must never become a hard dependency for the main RL path.
 
 2. **Do not depend on `xiangqi.js` in the training/search core.**
    - UI/frontend concerns are separate.
-   - The core Xiangqi rules engine must be implemented in Python first.
+   - The Python rules engine (`alphacchess/xiangqi_game.py` + `rules_v2.py`) is the correctness reference.
+   - The fast core (rules, search) is implemented in Rust under `rust/` and exposed to Python via PyO3
+     (approved by the project owner on 2026-12-04, superseding "Python first").
+   - The Rust core must agree with the Python reference and with Pikafish (perft, legal moves, rule judgements)
+     before it replaces the Python engine anywhere.
 
 3. **Keep the core path independent of Pikafish.**
    - Pikafish is optional for Phase 0.
@@ -58,8 +62,10 @@ It must never become a hard dependency for the main RL path.
    - Do not prematurely optimize.
 
 7. **Before Phase 3, run profiling first.**
-   - Only after profiling confirms hot spots may move generation / state update be rewritten in C++ / pybind11.
-   - If such an optimization is done, upper-layer interfaces must remain stable.
+   - Only after profiling confirms hot spots may move generation / state update be rewritten in a native language.
+   - Exception approved by the project owner (2026-12-04): the Rust core (`rust/`, PyO3 bindings) is being built now
+     as the basis of an Lc0-style engine; profiling of the Rust path is still required before further optimization.
+   - Upper-layer interfaces (OpenSpiel-style Game/State contract) must remain stable.
 
 8. **Every phase must include:**
    - runnable CLI entrypoints
