@@ -3,6 +3,12 @@
 use crate::board::*;
 use crate::rules::{self, HistView, Judgement, MaterialDraw, Reason};
 
+pub const OBS_V1_PLANES: usize = 15;
+pub const OBS_V1_LEN: usize = OBS_V1_PLANES * NSQ;
+pub const OBSERVATION_ENCODING_V1: &str = "v1_15planes";
+pub const ACTION_ENCODING_V1: &str = "v1_8100_from_to";
+pub const NUM_ACTIONS: usize = 8100;
+
 pub const START_FEN: &str = "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w";
 
 /// Action id used by the Python side: `from * 90 + to` (`v1_8100_from_to`).
@@ -362,6 +368,12 @@ impl Position {
     /// Rule-based judgement (rules v2 only): repetition, rule 60, insufficient material.
     /// The start position (no move played yet) is never judged, as in the Python reference.
     pub fn rule_judgement(&self) -> Option<Outcome> {
+        self.rule_judgement_at_ply(0)
+    }
+
+    /// Rule judgement as seen from a search `ply` plies below the search root (Pikafish
+    /// `rule_judge(result, ply)`); `ply == 0` is the game-level judgement.
+    pub fn rule_judgement_at_ply(&self, ply: usize) -> Option<Outcome> {
         if self.rules != RulesVersion::V2 || self.states.len() < 2 {
             return None;
         }
@@ -378,7 +390,9 @@ impl Position {
                 mv: s.mv,
             })
             .collect();
-        if let Some((j, reason)) = rules::judge_repetition(&views, st.rep_window as usize) {
+        if let Some((j, reason)) =
+            rules::judge_repetition_at_ply(&views, st.rep_window as usize, ply, st.rule60)
+        {
             let winner = match j {
                 Judgement::Draw => 0,
                 Judgement::Win => stm_sign,
@@ -437,10 +451,15 @@ impl Position {
     /// Full outcome, in the Python reference order: general capture, rule judgement
     /// (v2), then no legal moves (side to move loses).
     pub fn outcome(&self) -> Option<Outcome> {
+        self.outcome_at_ply(0)
+    }
+
+    /// Outcome as seen from `ply` plies below a search root (see `rule_judgement_at_ply`).
+    pub fn outcome_at_ply(&self, ply: usize) -> Option<Outcome> {
         if let Some(o) = self.general_capture_outcome() {
             return Some(o);
         }
-        if let Some(o) = self.rule_judgement() {
+        if let Some(o) = self.rule_judgement_at_ply(ply) {
             return Some(o);
         }
         let mut b = self.board.clone();
@@ -451,6 +470,24 @@ impl Position {
             });
         }
         None
+    }
+
+    /// Observation encoding `v1_15planes` (same layout as the Python
+    /// `XiangqiState.observation_tensor()`): planes 0-6 Red K A B N R C P, planes 7-13 Black,
+    /// plane 14 = 1.0 everywhere if Red is to move. `out.len()` must be 15 * 90.
+    pub fn encode_v1_15planes(&self, out: &mut [f32]) {
+        assert_eq!(out.len(), OBS_V1_LEN);
+        out.fill(0.0);
+        for (s, &p) in self.board.sq.iter().enumerate() {
+            if p != EMPTY {
+                let plane =
+                    (kind_of(p) - 1) as usize + if color_of(p) == Color::Black { 7 } else { 0 };
+                out[plane * NSQ + s] = 1.0;
+            }
+        }
+        if self.stm == Color::Red {
+            out[14 * NSQ..].fill(1.0);
+        }
     }
 
     /// Legal-move perft (ignores rule judgements, like Pikafish `go perft`).

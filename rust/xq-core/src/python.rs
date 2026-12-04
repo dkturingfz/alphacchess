@@ -82,6 +82,18 @@ impl PyPosition {
             _ => vec![0.0, 0.0],
         }
     }
+    /// `v1_15planes` observation as nested lists [15][10][9] of ints, like the Python reference.
+    fn observation_tensor(&self) -> Vec<Vec<Vec<i32>>> {
+        let mut buf = vec![0.0f32; crate::OBS_V1_LEN];
+        self.inner.encode_v1_15planes(&mut buf);
+        (0..crate::OBS_V1_PLANES)
+            .map(|pl| {
+                (0..10)
+                    .map(|r| (0..9).map(|c| buf[pl * 90 + r * 9 + c] as i32).collect())
+                    .collect()
+            })
+            .collect()
+    }
     fn perft(&mut self, depth: u32) -> u64 {
         self.inner.perft(depth)
     }

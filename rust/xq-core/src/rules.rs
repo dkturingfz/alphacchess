@@ -290,13 +290,40 @@ pub fn detect_chases(hist: &[HistView], d: usize) -> Judgement {
 }
 
 /// Root-level repetition part of Pikafish `rule_judge` (third occurrence).
-pub fn judge_repetition(hist: &[HistView], rep_window: usize) -> Option<(Judgement, Reason)> {
+/// Repetition part of Pikafish `rule_judge`, at search depth `ply` (0 = root).
+///
+/// * At the root (`ply == 0`) a position is judged on its third occurrence.
+/// * Inside a search tree (`ply > 0`) a position that repeats once *after* the root is
+///   judged as well. Draws are returned at once; a perpetual-check / perpetual-chase
+///   "mate" on a two-fold repetition is only returned when the cycle is clean (Pikafish's
+///   "2 fold mates need further investigations" branch), otherwise the position is left
+///   unjudged.
+///
+/// `rule60` is the current rule-60 counter. Pikafish uses a counting Bloom filter for
+/// "how often does this key occur in the history before the current position"; exact
+/// counts are used here (no false positives).
+pub fn judge_repetition_at_ply(
+    hist: &[HistView],
+    rep_window: usize,
+    ply: usize,
+    rule60: u16,
+) -> Option<(Judgement, Reason)> {
     if rep_window < 4 {
         return None;
     }
     let n = hist.len();
     let prev = |i: usize| &hist[n - 1 - i];
+    let same = |a: &HistView, b: &HistView| a.key == b.key && a.stm == b.stm && a.board == b.board;
     let cur = prev(0);
+    // Occurrences of each key among all positions before the current one.
+    let mut filter: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+    if ply > 0 {
+        for h in &hist[..n - 1] {
+            *filter.entry(h.key).or_insert(0) += 1;
+        }
+    }
+    let count = |k: u64| filter.get(&k).copied().unwrap_or(0);
+
     let mut cnt = 0;
     let mut check_them = cur.in_check && prev(2).in_check;
     let mut check_us = prev(1).in_check && prev(3).in_check;
@@ -304,39 +331,66 @@ pub fn judge_repetition(hist: &[HistView], rep_window: usize) -> Option<(Judgeme
     while i <= rep_window {
         let stp = prev(i);
         check_them = check_them && stp.in_check;
-        if stp.key == cur.key && stp.board == cur.board && stp.stm == cur.stm {
+        if same(stp, cur) {
             cnt += 1;
-            if cnt == 2 {
-                if !check_them && !check_us {
-                    let res = detect_chases(hist, i);
-                    let reason = if res == Judgement::Draw {
-                        Reason::RepetitionDraw
+            if cnt == 2 || ply > i {
+                let (res, reason) = if !check_them && !check_us {
+                    let r = detect_chases(hist, i);
+                    (
+                        r,
+                        if r == Judgement::Draw {
+                            Reason::RepetitionDraw
+                        } else {
+                            Reason::PerpetualChase
+                        },
+                    )
+                } else {
+                    let r = if !check_us {
+                        Judgement::Win
+                    } else if !check_them {
+                        Judgement::Loss
                     } else {
-                        Reason::PerpetualChase
+                        Judgement::Draw
                     };
+                    (
+                        r,
+                        if r == Judgement::Draw {
+                            Reason::RepetitionDraw
+                        } else {
+                            Reason::PerpetualCheck
+                        },
+                    )
+                };
+                if res == Judgement::Draw || cnt == 2 {
                     return Some((res, reason));
                 }
-                let res = if !check_us {
-                    Judgement::Win
-                } else if !check_them {
-                    Judgement::Loss
-                } else {
-                    Judgement::Draw
-                };
-                let reason = if res == Judgement::Draw {
-                    Reason::RepetitionDraw
-                } else {
-                    Reason::PerpetualCheck
-                };
-                return Some((res, reason));
+                // Two-fold "mate": only if the cycle is clean.
+                if count(cur.key) <= 1 {
+                    let prev1_matches = n > i + 1 && same(prev(1), prev(i + 1));
+                    if rule60 < RULE60_LIMIT_PLIES && prev1_matches {
+                        let mut j = 2;
+                        while j < i && count(prev(j).key) <= 1 {
+                            j += 1;
+                        }
+                        if j == i {
+                            return Some((res, reason));
+                        }
+                    }
+                    break;
+                }
             }
         }
-        if i + 1 <= rep_window {
+        if i < rep_window {
             check_us = check_us && prev(i + 1).in_check;
         }
         i += 2;
     }
     None
+}
+
+/// Root-level (ply 0) repetition judgement: third occurrence.
+pub fn judge_repetition(hist: &[HistView], rep_window: usize) -> Option<(Judgement, Reason)> {
+    judge_repetition_at_ply(hist, rep_window, 0, 0)
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]

@@ -40,4 +40,28 @@
 
 - 子力不足判和：只有单元测试，没有在随机对局中大量出现。
 - check10 规则：Rust 与 Python 的移植一致；但 Python 参照本身对这条规则也没有专门的引擎验证。
-- 搜索树内的重复判定（皮卡鱼 `ply > i` 分支）尚未实现，属于 `xq-search` 阶段的工作。
+- 搜索树内的重复判定（皮卡鱼 `ply > i` 分支）已在 `xq-search` v0.1 中实现，见下节；但这一分支目前只有单元测试，还没有和皮卡鱼的搜索结果做过对照。
+
+## xq-search v0.1：单线程 MCTS + 随机网络端到端（2026-12-04）
+
+整条链路：`xq-core` 局面 → `v1_15planes` 编码 → `xq-nn` 随机 MLP（批量评估）→ `xq-search` PUCT MCTS（树内规则判定）→ 自对弈 → JSONL 棋谱（带版本元数据）。
+
+| # | 验收标准 | 结果 |
+|---|---|---|
+| 1 | 能找到一步杀；任意 minibatch 大小下根节点访问计数精确（包括收集批次时遇到终局叶子） | 通过（`finds_mate_in_one`、`visit_accounting_is_exact`、`visit_budget_exact_with_terminals_and_batches`） |
+| 2 | 树内长将按皮卡鱼语义判定：整个循环在树内时第 2 次出现即判将方负；跨过根节点的 2 次重复不算终局 | 通过（`xq-core` 的 `two_fold_judged_only_inside_search_tree` 测试逐 ply 验证 ply ≤ 4 不判、ply ≥ 5 判长将负；`xq-search` 的 `in_tree_perpetual_check_is_judged`、`root_two_fold_is_not_terminal`） |
+| 3 | 随机网络自对弈能下到终局；棋谱用 Python 参照实现重放，终局判定一致 | 通过：20 局，2,543 ply，每一步局面、着法合法性、访问数总和、最终原因和胜负与参照实现全部一致（重复判和 11 局，无着可走 9 局） |
+| 4 | `observation_tensor` 与 Python 参照实现一致 | 通过：`tests/test_xq_core_bindings.py::test_observation_tensor_matches_python_reference` |
+
+20 局自对弈中，搜索树内遇到的终局叶子：无着可走 632 次，重复判和 496 次。随机网络的棋里没有出现长将、长捉，这部分由上面的定向测试覆盖。
+
+Python 全量测试：77 项通过，1 项跳过（需要 `PIKAFISH_PATH`）。
+
+### 性能基线（本容器，单线程，仅作量级参考）
+
+| 评估器 | playouts/秒 | 说明 |
+|---|---|---|
+| `uniform`（不算网络） | 约 209,000 | 只有搜索本身的开销：选择、每个叶子都从根局面克隆并重走着法、树内规则判定、扩展 |
+| `random_mlp(hidden=32)` | 约 9,500 | 时间主要花在 CPU 上的 MLP（8100×32 的策略层） |
+
+真实网络放到 GPU 上之后，瓶颈会在网络推理，单线程搜索开销暂时不是问题。多线程、树复用、Dirichlet 噪声、WDL/MLH 头等，要等性能剖析之后再做（AGENTS 第 7 条）。

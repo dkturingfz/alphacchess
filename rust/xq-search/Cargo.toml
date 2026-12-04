@@ -1,0 +1,11 @@
+[package]
+name = "xq-search"
+version = "0.1.0"
+edition = "2021"
+description = "Single-threaded PUCT MCTS (Lc0-style) for Xiangqi with in-tree rule judgement"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+xq-core = { path = "../xq-core" }
+xq-nn = { path = "../xq-nn" }

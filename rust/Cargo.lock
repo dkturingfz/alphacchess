@@ -178,3 +178,18 @@ version = "0.1.0"
 dependencies = [
  "pyo3",
 ]
+
+[[package]]
+name = "xq-nn"
+version = "0.1.0"
+dependencies = [
+ "xq-core",
+]
+
+[[package]]
+name = "xq-search"
+version = "0.1.0"
+dependencies = [
+ "xq-core",
+ "xq-nn",
+]

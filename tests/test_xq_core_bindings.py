@@ -73,3 +73,18 @@ def test_undo_restores_state():
     p.apply_action(iccs_to_action("h2e2"))
     p.undo()
     assert p.to_fen() == INITIAL_FEN and p.game_ply() == 0
+
+
+def test_observation_tensor_matches_python_reference():
+    """v1_15planes encoding (fed to the network by the Rust search) equals the reference."""
+    rng = random.Random(5)
+    for _ in range(20):
+        st = XiangqiState.from_fen(INITIAL_FEN)
+        rs = xq_core.Position(INITIAL_FEN)
+        for _ in range(rng.randint(0, 60)):
+            if st.is_terminal():
+                break
+            a = rng.choice(st.legal_actions())
+            st.apply_action(a)
+            rs.apply_action(a)
+        assert rs.observation_tensor() == st.observation_tensor()

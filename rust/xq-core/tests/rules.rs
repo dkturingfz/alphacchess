@@ -87,3 +87,36 @@ fn fen_roundtrip() {
     let p = Position::startpos(RulesVersion::V2);
     assert_eq!(p.to_fen(), xq_core::START_FEN);
 }
+
+/// In-tree (search) judgement: a 2-fold repetition is judged only when the whole cycle
+/// lies below the search root (`ply > i`, Pikafish `rule_judge(result, ply)`), and a
+/// non-draw 2-fold result additionally needs a clean cycle.
+#[test]
+fn two_fold_judged_only_inside_search_tree() {
+    let mut p = Position::from_fen("3k5/9/R8/9/9/9/9/9/9/5K3 w", RulesVersion::V2).unwrap();
+    for m in "a7a9 d9d8 a9a8 d8d9 a8a9 d9d8".split_whitespace() {
+        let (f, t) = iccs_to_move(m).unwrap();
+        p.make_move(f, t);
+    }
+    // Position after ply 6 == position after ply 2 (2-fold), cycle length i = 4.
+    assert_eq!(
+        p.rule_judgement_at_ply(0),
+        None,
+        "root: third occurrence needed"
+    );
+    for ply in 1..=4 {
+        assert_eq!(
+            p.rule_judgement_at_ply(ply),
+            None,
+            "ply {ply} <= i: cycle crosses the root"
+        );
+    }
+    for ply in 5..=8 {
+        let o = p
+            .rule_judgement_at_ply(ply)
+            .expect("ply > i: cycle inside the tree");
+        assert_eq!(o.reason, Reason::PerpetualCheck);
+        assert_eq!(o.winner, -1, "red gives the perpetual check and loses");
+        assert_eq!(p.outcome_at_ply(ply), Some(o));
+    }
+}

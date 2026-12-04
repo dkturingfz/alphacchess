@@ -6,15 +6,18 @@ Cargo workspace for the native engine (做法 B: Rust, Lc0-style architecture; s
 
 | crate | status | contents |
 |---|---|---|
-| `xq-core` | v0.1 | board, move generation, make/unmake, Zobrist keys, rules v2 (perpetual check/chase, repetition, rule 60, insufficient material), perft, PyO3 bindings |
-| `xq-nn`, `xq-search`, `xq-uci` | planned | see `docs/lc0_audit.md` §5 |
+| `xq-core` | v0.1 | board, move generation, make/unmake, Zobrist keys, rules v2 (perpetual check/chase, repetition, rule 60, insufficient material) incl. search-time (`ply`-aware) judgement, `v1_15planes` encoder, perft, PyO3 bindings |
+| `xq-nn` | v0.1 | `Evaluator` trait (batched policy logits over 8100 actions + side-to-move value); `UniformEvaluator`; `RandomMlp` (seeded, untrained stand-in network) |
+| `xq-search` | v0.1 | single-threaded PUCT MCTS (Lc0 defaults), minibatch gathering with collisions, in-tree rule judgement, self-play example |
+| `xq-uci` | planned | see `docs/lc0_audit.md` §5 |
 
 ## Build and test
 
 ```bash
 make rust-test        # cargo test (+ perft(4) in release)
-make rust-python      # maturin develop --release -> `import xq_core`
+make rust-python      # build + install the extension -> `import xq_core`
 make crosscheck-rust  # Rust vs Python reference in lockstep (+ perft vs Pikafish if PIKAFISH_PATH is set)
+make selfplay-smoke   # random net -> MCTS -> self-play games -> rust/target/selfplay_smoke.jsonl
 ```
 
 Perft from the command line:
@@ -23,12 +26,24 @@ Perft from the command line:
 cargo run --release --example perft -- 5
 ```
 
+Self-play with a random network:
+
+```bash
+cargo run --release -p xq-search --example selfplay -- --games 3 --visits 200 --out games.jsonl
+```
+
+Each JSONL line is one game: version metadata (`action_encoding_version`,
+`observation_encoding_version`, `dataset_schema_version`, `rules_version`), evaluator name,
+seed, result and reason, and per ply the FEN, the move played, root Q, the root visit
+distribution `[[action, visits], ...]` and the terminal verdicts met inside the tree.
+
 ## Python API (`xq_core.Position`)
 
 Names follow `XiangqiState`: `Position(fen=None, rules_version="v2_pikafish_compat")`,
 `legal_actions()` (sorted `v1_8100_from_to` ids), `apply_action(a)`, `undo()`,
 `current_player()` (+1 Red / -1 Black), `is_terminal()`, `terminal_reason()`, `returns()`,
-`to_fen()`, `rule60`, `in_check()`, `key()`, `game_ply()`, `perft(depth)`.
+`to_fen()`, `rule60`, `in_check()`, `key()`, `game_ply()`, `perft(depth)`,
+`observation_tensor()` (15×10×9, same as the reference).
 
 FEN accepts the optional Pikafish/UCI fields `<board> <side> - - <rule60> <fullmove>`.
 
@@ -36,15 +51,38 @@ FEN accepts the optional Pikafish/UCI fields `<board> <side> - - <rule60> <fullm
 
 - Square `sq = row * 9 + col`, row 0 = Black's back rank (top of FEN), as in the Python reference.
 - Action id `from * 90 + to` (`v1_8100_from_to`); ICCS move strings use files a–i, ranks 0–9 from Red's side.
-- Rule judgement semantics = Pikafish `rule_judge` at the root (`ply == 0`). Search-time
-  (in-tree) judgement will need the `ply > i` branch as well; see `docs/lc0_audit.md` §3.1.
+- `Position::outcome()` / `rule_judgement()` = game-level judgement (Pikafish `rule_judge` at
+  `ply == 0`: third occurrence). `outcome_at_ply(ply)` is the search-time judgement: a cycle
+  lying entirely below the search root (`ply > cycle length`) is judged at the second
+  occurrence, a non-draw 2-fold verdict only on a clean cycle (see `docs/lc0_audit.md` §3.1).
 
-## Acceptance criteria (xq-core v0.1)
+## Search (xq-search v0.1)
 
+- PUCT: `Q + cpuct(N)·P·sqrt(max(N_children,1)) / (1 + n + n_in_flight)`,
+  `cpuct(N) = 1.745 + 3.894·ln((N + 38739)/38739)`; FPU reduction 0.330 (also at the root);
+  policy softmax temperature 1.359 (Lc0 defaults, all in `SearchParams`).
+- Leaves are gathered into minibatches with in-flight counts; a collision ends the batch.
+  Terminal leaves are backed up immediately without network evaluation.
+- Plain tree, no transposition DAG (a Xiangqi verdict depends on the path). Lc0's
+  "two-fold = draw" shortcut is not used. No tree reuse yet (TODO: re-judge cached
+  repetition verdicts when the root moves).
+- Not yet: multithreading, Dirichlet noise, WDL/MLH heads, smart pruning, time management.
+
+## Acceptance criteria
+
+xq-core v0.1:
 1. perft from the start position equals Pikafish to depth 5 (133,312,995).
 2. perft(3) equals Pikafish on random positions.
 3. Legal action lists, FEN, rule60 counter, terminal flag / reason / returns equal the Python
    reference after every ply of random games and of check/chase-biased repetition cycles.
-4. Python binding tests pass (`tests/test_xq_core_bindings.py`).
+4. Python binding tests pass (`tests/test_xq_core_bindings.py`), incl. `observation_tensor` parity.
 
-Results of the validation run are recorded in `docs/xq_core_validation.md`.
+xq-search v0.1:
+1. Finds a forced mate in one; root visit accounting is exact for every minibatch size,
+   including when terminal leaves are hit while a batch is gathered.
+2. In-tree perpetual check is judged with Pikafish semantics (checker loses at the 2nd
+   occurrence inside the tree; a 2-fold crossing the root is not terminal).
+3. A full self-play game with the random network runs to a terminal verdict; game records
+   replayed through the Python reference give the same final verdict.
+
+Results of the validation runs are recorded in `docs/xq_core_validation.md`.

@@ -1,9 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["xq-core"]
+members = ["xq-core", "xq-nn", "xq-search"]
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
 debug = false
+
+[profile.test]
+opt-level = 2

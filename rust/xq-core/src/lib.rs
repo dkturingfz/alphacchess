@@ -17,6 +17,6 @@ mod python;
 pub use board::{Board, Color, Sq};
 pub use position::{
     decode_action, encode_action, iccs_to_move, move_to_iccs, Outcome, Position, RulesVersion,
-    START_FEN,
+    ACTION_ENCODING_V1, NUM_ACTIONS, OBSERVATION_ENCODING_V1, OBS_V1_LEN, OBS_V1_PLANES, START_FEN,
 };
 pub use rules::Reason;
