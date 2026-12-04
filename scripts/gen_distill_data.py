@@ -24,6 +24,9 @@ import hashlib
 import json
 import multiprocessing as mp
 import os
+import secrets
+import signal
+import zlib
 import sys
 import time
 from dataclasses import asdict, fields
@@ -43,6 +46,8 @@ _engine_args: tuple = ()
 
 def _init_worker(engine_path: str, cfg_dict: dict, prefer_rust: bool) -> None:
     global _session, _engine_args
+    # Ctrl-C is handled by the parent, which stops the pool and finalizes the manifest.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     _engine_args = (engine_path, DistillConfig(**cfg_dict), prefer_rust)
     _session = TeacherSession(*_engine_args)
 
@@ -91,6 +96,11 @@ class ShardWriter:
         self.fh.write(json.dumps(rec, separators=(",", ":")) + "\n")
         self.count += 1
 
+    def flush(self) -> None:
+        """Make everything written so far readable even if the process dies (gzip sync flush)."""
+        if self.fh is not None:
+            self.fh.flush()
+
     def close(self) -> None:
         if self.fh is not None:
             self.fh.close()
@@ -98,17 +108,21 @@ class ShardWriter:
 
 
 def read_jsonl_gz(path: Path) -> Iterable[dict]:
-    with gzip.open(path, "rt", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                break  # truncated tail of an interrupted shard
-            if "_header" not in rec:
-                yield rec
+    """Records of a shard; a tail cut off by an interrupted run is ignored."""
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    return
+                if "_header" not in rec:
+                    yield rec
+    except (EOFError, OSError, zlib.error):
+        return
 
 
 def main() -> int:
@@ -179,11 +193,16 @@ def main() -> int:
     }
     manifest_path.write_text(json.dumps(manifest, indent=2))
 
+    # Positions and the game record of a game share this token; a game counts only once its
+    # record is written (after its positions), so positions left by an interrupted game are
+    # ignored by the loader, and the game is replayed on --resume.
+    run_token = secrets.token_hex(4)
     todo = [(gid, game_seed(args.seed, gid)) for gid in range(args.games) if gid not in done]
     pw = ShardWriter(out, "positions", header, args.shard_size, pos_index)
     gw = ShardWriter(out, "games", header, 10_000, game_index)
     n_games, n_pos, errors, reasons = len(done), prev_manifest.get("positions", 0), [], dict(prev_manifest.get("end_reasons", {}))
     t0, last = time.time(), 0.0
+    interrupted = False
     ctx = mp.get_context("spawn")
     try:
         with ctx.Pool(args.workers, _init_worker, (args.engine, asdict(cfg), args.referee == "xq_core")) as pool:
@@ -192,10 +211,13 @@ def main() -> int:
                     errors.append({"game_id": res["game_id"], "error": res["error"]})
                     continue
                 g = res["game"]
-                for p in g.pop("positions"):
-                    pw.write(p)
-                    n_pos += 1
-                gw.write({**g, "start_fen": START_FEN})
+                positions = g.pop("positions")
+                for p in positions:
+                    pw.write({**p, "run_token": run_token})
+                pw.flush()
+                gw.write({**g, "start_fen": START_FEN, "run_token": run_token, "labelled": len(positions)})
+                gw.flush()
+                n_pos += len(positions)
                 n_games += 1
                 reasons[g["reason"]] = reasons.get(g["reason"], 0) + 1
                 now = time.time()
@@ -204,12 +226,21 @@ def main() -> int:
                     rate = (n_pos - prev_manifest.get("positions", 0)) / max(now - t0, 1e-9) * 3600
                     print(f"[{now - t0:7.0f}s] games {n_games}/{args.games}  positions {n_pos}  "
                           f"{rate:,.0f} positions/h  errors {len(errors)}", file=sys.stderr, flush=True)
+    except KeyboardInterrupt:
+        interrupted = True
+        print("interrupted: finished games are kept, rerun with --resume", file=sys.stderr, flush=True)
     finally:
         pw.close()
         gw.close()
+        games_recs = [r for p in sorted(out.glob("games-*.jsonl.gz")) for r in read_jsonl_gz(p)]
+        n_games = len({r["game_id"] for r in games_recs})
+        n_pos = sum(r.get("labelled", 0) for r in games_recs)
+        reasons = {}
+        for r in games_recs:
+            reasons[r["reason"]] = reasons.get(r["reason"], 0) + 1
         manifest.update(
             {
-                "status": "complete" if n_games == args.games else "partial",
+                "status": "complete" if n_games == args.games else ("interrupted" if interrupted else "partial"),
                 "games": n_games,
                 "positions": n_pos,
                 "end_reasons": reasons,
@@ -222,7 +253,7 @@ def main() -> int:
         )
         manifest_path.write_text(json.dumps(manifest, indent=2))
     print(json.dumps({k: manifest[k] for k in ("status", "games", "positions", "end_reasons")}, indent=2))
-    return 0 if not errors else 1
+    return 130 if interrupted else (0 if not errors else 1)
 
 
 if __name__ == "__main__":

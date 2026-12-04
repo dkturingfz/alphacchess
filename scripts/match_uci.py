@@ -60,6 +60,7 @@ def main() -> int:
     ap.add_argument("--referee", choices=["xq_core", "python"], default="xq_core")
     ap.add_argument("--keep-info", action="store_true", help="store each engine's last info line per move")
     ap.add_argument("--out", default="", help="JSON report path (games included)")
+    ap.add_argument("--quiet", action="store_true", help="print a one-line summary instead of the JSON report")
     args = ap.parse_args()
     if not args.engine_b:
         raise SystemExit("engine B missing: set PIKAFISH_PATH or pass --engine-b")
@@ -114,7 +115,11 @@ def main() -> int:
         "end_reasons": reasons,
         "elapsed_s": round(time.time() - t0, 1),
     }
-    print(json.dumps(report, indent=2))
+    if args.quiet:
+        print(f"{report['engine_a']['name']} vs {report['engine_b']['name']} ({args.b_go}): W-D-L "
+              f"{wdl['win']}-{wdl['draw']}-{wdl['loss']}, score {report['a_score']}, Elo {report['a_elo']}")
+    else:
+        print(json.dumps(report, indent=2))
     if args.out:
         Path(args.out).write_text(json.dumps({**report, "games": games}, indent=2))
     return 0

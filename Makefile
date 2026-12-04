@@ -5,7 +5,7 @@ validate: validate-fen-assets
 validate-fen-assets:
 	python scripts/check_fen_assets.py
 
-.PHONY: rust-test rust-python crosscheck-rust selfplay-smoke xq-uci match-pikafish onnx-test xq-uci-onnx distill-smoke train-smoke
+.PHONY: rust-test rust-python crosscheck-rust selfplay-smoke xq-uci match-pikafish onnx-test xq-uci-onnx distill-smoke train-smoke pipeline-smoke
 
 # Rust core: unit/integration tests (incl. perft(4) in release)
 rust-test:
@@ -52,3 +52,7 @@ train-smoke: distill-smoke
 # UCI engine with the ONNX backend
 xq-uci-onnx:
 	cd rust && cargo build --release -p xq-uci --features onnx
+
+# One-click pipeline smoke run (needs PIKAFISH_PATH, torch, onnx, onnxruntime); see docs/pipeline.md
+pipeline-smoke:
+	python scripts/pipeline.py --config configs/pipeline_smoke.json --root rust/target/pipeline_runs

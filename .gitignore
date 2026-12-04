@@ -23,3 +23,6 @@ scratch/**
 
 # Rust build output
 rust/target/
+
+# One-click pipeline outputs (scripts/pipeline.py)
+runs/

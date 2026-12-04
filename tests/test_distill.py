@@ -13,6 +13,7 @@ import pytest
 
 from alphacchess.distill import PvLine, parse_multipv, sample_move
 from alphacchess.distill_loader import DistillDataset, TargetConfig, drop_reason, policy_target, value_target
+from alphacchess.versions import VERSION_METADATA
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -124,3 +125,42 @@ def test_generator_end_to_end_with_resume(tmp_path):
         assert rec["result_red"] == g["result_red"]
     n = sum(len(b["wdl"]) for b in ds.batches(16, TargetConfig(drop_window_repeat=False, max_rule60=200)))
     assert n == len(recs)
+
+
+def test_loader_drops_orphan_positions_and_tolerates_cut_shards(tmp_path):
+    """After an interrupted run: positions whose game record was never written (or was written
+    by another run, i.e. the game was replayed on --resume) are ignored, and a shard cut off
+    mid-stream or left empty does not stop loading."""
+    hdr = json.dumps({"_header": {}}) + "\n"
+
+    def pos(gid, ply, tok):
+        return json.dumps({"game_id": gid, "ply": ply, "run_token": tok}) + "\n"
+
+    with gzip.open(tmp_path / "positions-00000.jsonl.gz", "wt") as f:  # interrupted run "a"
+        f.write(hdr + pos(0, 0, "a") + pos(0, 1, "a") + pos(1, 0, "a") + pos(2, 0, "a"))
+    with gzip.open(tmp_path / "games-00000.jsonl.gz", "wt") as f:  # only game 0 finished in run "a"
+        f.write(hdr + json.dumps({"game_id": 0, "run_token": "a", "labelled": 2}) + "\n")
+    with gzip.open(tmp_path / "positions-00001.jsonl.gz", "wt") as f:  # resume run "b" replays 1 and 2
+        f.write(hdr + pos(1, 0, "b") + pos(2, 0, "b") + pos(2, 1, "b"))
+    with gzip.open(tmp_path / "games-00001.jsonl.gz", "wt") as f:
+        f.write(hdr + "".join(json.dumps({"game_id": g, "run_token": "b"}) + "\n" for g in (1, 2)))
+    # a shard whose gzip stream was cut off (process killed) and an empty one
+    blob = gzip.compress((hdr + pos(3, 0, "c") * 50).encode())
+    (tmp_path / "positions-00002.jsonl.gz").write_bytes(blob[: len(blob) // 2])
+    (tmp_path / "games-00002.jsonl.gz").write_bytes(b"")
+
+    (tmp_path / "manifest.json").write_text(json.dumps({"distill_schema_version": "pikafish_distill_v1", "metadata": VERSION_METADATA}))
+    recs = sorted((r["game_id"], r["ply"], r["run_token"]) for r in DistillDataset(tmp_path).records())
+    assert recs == [(0, 0, "a"), (0, 1, "a"), (1, 0, "b"), (2, 0, "b"), (2, 1, "b")]
+
+
+def test_generator_reader_tolerates_cut_shards(tmp_path):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from gen_distill_data import read_jsonl_gz
+
+    blob = gzip.compress(("".join(json.dumps({"game_id": i}) + "\n" for i in range(2000))).encode())
+    (tmp_path / "cut.jsonl.gz").write_bytes(blob[: len(blob) // 2])
+    (tmp_path / "empty.jsonl.gz").write_bytes(b"")
+    got = [r["game_id"] for r in read_jsonl_gz(tmp_path / "cut.jsonl.gz")]
+    assert got == list(range(len(got))) and len(got) < 2000
+    assert list(read_jsonl_gz(tmp_path / "empty.jsonl.gz")) == []

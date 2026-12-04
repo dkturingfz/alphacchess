@@ -49,7 +49,7 @@ class UciEngine:
                 self.name = line[len("id name "):].strip()
         for k, v in self.options.items():
             self.send(f"setoption name {k} value {v}")
-        self.sync()
+        self.init_lines = self.sync()  # e.g. "info string error: ..." while loading a network
 
     def send(self, line: str) -> None:
         try:
@@ -71,9 +71,9 @@ class UciEngine:
             if line.startswith(prefix):
                 return lines
 
-    def sync(self) -> None:
+    def sync(self) -> List[str]:
         self.send("isready")
-        self.read_until("readyok")
+        return self.read_until("readyok")
 
     def new_game(self) -> None:
         self.send("ucinewgame")

@@ -2,6 +2,8 @@
 
 ## 一条龙
 
+一键脚本见 docs/pipeline.md（`python scripts/pipeline.py --config configs/pipeline_smoke.json --pikafish <路径>`）。以下是分步手动执行的做法。
+
 ```bash
 # 1. 生成数据（docs/distill_data.md）
 python scripts/gen_distill_data.py --out data/distill/run1 --games 20000 --workers 16

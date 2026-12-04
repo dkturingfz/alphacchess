@@ -19,6 +19,7 @@ Batches are numpy arrays: planes float32 [B,15,10,9] (v1_15planes), policy float
 from __future__ import annotations
 
 import gzip
+import zlib
 import hashlib
 import json
 import math
@@ -111,6 +112,24 @@ def _encoder():
         return enc
 
 
+def _read_gz(path: Path) -> Iterator[dict]:
+    """Records of a shard; a tail cut off by an interrupted run is ignored."""
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    return
+                if "_header" not in rec:
+                    yield rec
+    except (EOFError, OSError, zlib.error):
+        return
+
+
 class DistillDataset:
     def __init__(self, path: str | Path):
         self.path = Path(path)
@@ -121,6 +140,18 @@ class DistillDataset:
             if self.manifest["metadata"][k] != VERSION_METADATA[k]:
                 raise ValueError(f"dataset {k}={self.manifest['metadata'][k]}, expected {VERSION_METADATA[k]}")
         self.shards = sorted(self.path.glob("positions-*.jsonl.gz"))
+        # A position is valid only if its game record was written in the same run
+        # (positions of a game interrupted before its record are left over on resume).
+        # Data without game shards (synthetic test sets) is taken as is.
+        game_shards = sorted(self.path.glob("games-*.jsonl.gz"))
+        self.valid_games = (
+            {(g["game_id"], g.get("run_token")) for p in game_shards for g in _read_gz(p)}
+            if game_shards else None
+        )
+
+    def games(self) -> Iterator[dict]:
+        for p in sorted(self.path.glob("games-*.jsonl.gz")):
+            yield from _read_gz(p)
 
     def split_filter(self, val_permille: int, want_val: bool) -> Callable[[int], bool]:
         """Game-level train/validation split (positions of one game never straddle it)."""
@@ -134,17 +165,9 @@ class DistillDataset:
 
     def records(self, shards: Optional[List[Path]] = None) -> Iterator[dict]:
         for p in shards or self.shards:
-            with gzip.open(p, "rt", encoding="utf-8") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        rec = json.loads(line)
-                    except json.JSONDecodeError:
-                        break  # truncated tail of an interrupted shard
-                    if "_header" not in rec:
-                        yield rec
+            for rec in _read_gz(p):
+                if self.valid_games is None or (rec["game_id"], rec.get("run_token")) in self.valid_games:
+                    yield rec
 
     def stats(self, cfg: TargetConfig = TargetConfig()) -> dict:
         n, kept, drops, depth, nlines, value_sum = 0, 0, {}, [], [], np.zeros(3)

@@ -1,0 +1,12 @@
+{
+  "name": "smoke",
+  "description": "A few minutes end to end to check the machine before the full run.",
+  "generate": {"games": 40, "seed": 1, "label_go": "nodes 3000", "label_multipv": 8, "label_fraction": 1.0,
+               "play_go": "nodes 1000", "opening_random_plies": 2, "sample_plies": 20, "sample_multipv": 4,
+               "sample_tau": 0.08, "sample_max_drop": 0.15, "max_plies": 200, "hash_mb": 16},
+  "train": {"net": "4x32", "steps": 300, "batch_size": 128, "lr": 0.002, "lr_final_frac": 0.1, "warmup_steps": 30,
+            "weight_decay": 0.0001, "value_weight": 1.0, "val_permille": 100, "val_batches": 4, "eval_every": 100,
+            "log_every": 50, "ckpt_every": 150, "shuffle_buffer": 5000, "loader_workers": 2, "seed": 0},
+  "eval": {"visits": 200, "minibatch": 32, "backend": "cpu", "pairs": 2, "opening_plies": 2, "max_plies": 200,
+           "seed": 7, "opponents": ["depth 1"]}
+}
