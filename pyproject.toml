@@ -7,6 +7,10 @@ name = "alphacchess"
 version = "0.1.0"
 requires-python = ">=3.10"
 
+[project.optional-dependencies]
+# Training side and ONNX tooling (the rules core and engine do not need these).
+train = ["numpy", "torch", "onnx", "onnxruntime"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 

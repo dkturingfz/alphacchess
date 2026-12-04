@@ -19,12 +19,13 @@ Batches are numpy arrays: planes float32 [B,15,10,9] (v1_15planes), policy float
 from __future__ import annotations
 
 import gzip
+import hashlib
 import json
 import math
 import random
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 
@@ -121,6 +122,16 @@ class DistillDataset:
                 raise ValueError(f"dataset {k}={self.manifest['metadata'][k]}, expected {VERSION_METADATA[k]}")
         self.shards = sorted(self.path.glob("positions-*.jsonl.gz"))
 
+    def split_filter(self, val_permille: int, want_val: bool) -> Callable[[int], bool]:
+        """Game-level train/validation split (positions of one game never straddle it)."""
+        salt = f"{self.manifest['generation_config_hash']}:{self.manifest['seed']}"
+
+        def f(game_id: int) -> bool:
+            h = int(hashlib.sha256(f"{salt}:{game_id}".encode()).hexdigest()[:8], 16) % 1000
+            return (h < val_permille) == want_val
+
+        return f
+
     def records(self, shards: Optional[List[Path]] = None) -> Iterator[dict]:
         for p in shards or self.shards:
             with gzip.open(p, "rt", encoding="utf-8") as f:
@@ -157,11 +168,18 @@ class DistillDataset:
         }
 
     def batches(
-        self, batch_size: int, cfg: TargetConfig = TargetConfig(), shuffle_buffer: int = 50_000, seed: int = 0
+        self,
+        batch_size: int,
+        cfg: TargetConfig = TargetConfig(),
+        shuffle_buffer: int = 50_000,
+        seed: int = 0,
+        shards: Optional[List[Path]] = None,
+        game_filter: Optional[Callable[[int], bool]] = None,
     ) -> Iterator[Dict[str, np.ndarray]]:
-        """One pass over the data with a shuffle buffer (shard order also shuffled)."""
+        """One pass over the data (or the given shards) with a shuffle buffer; shard order is
+        shuffled too. ``game_filter(game_id)`` selects games (train / validation split)."""
         rng = random.Random(seed)
-        shards = list(self.shards)
+        shards = list(shards if shards is not None else self.shards)
         rng.shuffle(shards)
         enc = _encoder()
         buf: List[dict] = []
@@ -188,6 +206,8 @@ class DistillDataset:
         pending: List[dict] = []
         for rec in self.records(shards):
             if drop_reason(rec, cfg):
+                continue
+            if game_filter is not None and not game_filter(rec["game_id"]):
                 continue
             if len(buf) < shuffle_buffer:
                 buf.append(rec)

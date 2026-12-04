@@ -5,7 +5,7 @@ validate: validate-fen-assets
 validate-fen-assets:
 	python scripts/check_fen_assets.py
 
-.PHONY: rust-test rust-python crosscheck-rust selfplay-smoke xq-uci match-pikafish onnx-test xq-uci-onnx distill-smoke
+.PHONY: rust-test rust-python crosscheck-rust selfplay-smoke xq-uci match-pikafish onnx-test xq-uci-onnx distill-smoke train-smoke
 
 # Rust core: unit/integration tests (incl. perft(4) in release)
 rust-test:
@@ -43,6 +43,11 @@ onnx-test:
 distill-smoke:
 	python scripts/gen_distill_data.py --out rust/target/distill_smoke --overwrite --games 4 --workers 2 --max-plies 80
 	python -c "from alphacchess.distill_loader import DistillDataset as D; print(D('rust/target/distill_smoke').stats())"
+
+# Training smoke: distill-smoke data -> tiny net -> checkpoint + ONNX (needs torch, onnx)
+train-smoke: distill-smoke
+	python scripts/train_distill.py --data rust/target/distill_smoke --out rust/target/train_smoke_$$(date +%s) --net 2x16 \
+		--steps 40 --batch-size 32 --warmup-steps 5 --log-every 10 --eval-every 20 --ckpt-every 20 --val-permille 250 --loader-workers 0
 
 # UCI engine with the ONNX backend
 xq-uci-onnx:
