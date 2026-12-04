@@ -1,0 +1,18 @@
+[package]
+name = "xq-core"
+version = "0.1.0"
+edition = "2021"
+description = "Xiangqi rules core: board, move generation, Pikafish-compatible rule judgement, perft"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+name = "xq_core"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+python = ["dep:pyo3"]
+
+[dependencies]
+pyo3 = { version = "0.23", optional = true, features = ["extension-module", "abi3-py39"] }
