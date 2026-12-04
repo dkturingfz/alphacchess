@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
+from . import rules_v2
+from .rules_v2 import RULES_V1, RULES_V2, HistEntry
 from .versions import VERSION_METADATA
 
 BOARD_RANKS = 10
@@ -71,8 +73,13 @@ class Move:
 
 
 class XiangqiGame:
+    def __init__(self, rules_version: str = RULES_V2):
+        if rules_version not in rules_v2.SUPPORTED_RULES_VERSIONS:
+            raise ValueError(f"Unsupported rules_version {rules_version!r}")
+        self.rules_version = rules_version
+
     def new_initial_state(self) -> "XiangqiState":
-        return XiangqiState.from_fen(INITIAL_FEN)
+        return XiangqiState.from_fen(INITIAL_FEN, rules_version=self.rules_version)
 
     def num_distinct_actions(self) -> int:
         return ACTION_SPACE_SIZE
@@ -82,16 +89,38 @@ class XiangqiGame:
 
 
 class XiangqiState:
-    def __init__(self, board: List[List[str]], current_player: int, move_number: int = 0):
+    def __init__(
+        self,
+        board: List[List[str]],
+        current_player: int,
+        move_number: int = 0,
+        rules_version: str = RULES_V2,
+        rule60: int = 0,
+    ):
+        if rules_version not in rules_v2.SUPPORTED_RULES_VERSIONS:
+            raise ValueError(f"Unsupported rules_version {rules_version!r}")
         self.board = board
         self._current_player = current_player
         self.move_number = move_number
+        self.rules_version = rules_version
         self._winner: Optional[int] = None
         self._terminal_reason: Optional[str] = None
+        # Rules v2 bookkeeping (Pikafish StateInfo: rule60, check10, repWindow + history).
+        self.rule60 = rule60
+        self._check10: Dict[int, int] = {RED: 0, BLACK: 0}
+        self._rep_window = 0
+        self._history: List[HistEntry] = []
+        if rules_version == RULES_V2:
+            self._history.append(self._hist_entry(None, False))
 
     @classmethod
-    def from_fen(cls, fen: str) -> "XiangqiState":
-        board_part, side = fen.strip().split()[:2]
+    def from_fen(cls, fen: str, rules_version: str = RULES_V2) -> "XiangqiState":
+        fields = fen.strip().split()
+        board_part, side = fields[:2]
+        # Optional Pikafish/UCI fields: "<board> <side> - - <rule60 plies> <fullmove>".
+        rule60 = int(fields[4]) if len(fields) >= 5 and fields[4].isdigit() else 0
+        if not 0 <= rule60 < rules_v2.RULE60_LIMIT_PLIES:
+            raise ValueError("FEN rule60 counter out of range")
         ranks = board_part.split("/")
         if len(ranks) != BOARD_RANKS:
             raise ValueError("Invalid FEN rank count")
@@ -106,16 +135,33 @@ class XiangqiState:
             if len(row) != BOARD_FILES:
                 raise ValueError("Invalid FEN row width")
             board.append(row)
-        current = RED if side.lower().startswith("w") else BLACK
-        st = cls(board, current)
+        current = RED if side.lower() in ("w", "r") else BLACK
+        st = cls(board, current, rules_version=rules_version, rule60=rule60)
         st._recompute_winner()
         return st
 
     def clone(self) -> "XiangqiState":
-        cloned = XiangqiState([row[:] for row in self.board], self._current_player, self.move_number)
+        cloned = XiangqiState(
+            [row[:] for row in self.board], self._current_player, self.move_number, rules_version=RULES_V1
+        )
+        cloned.rules_version = self.rules_version
         cloned._winner = self._winner
         cloned._terminal_reason = self._terminal_reason
+        cloned.rule60 = self.rule60
+        cloned._check10 = dict(self._check10)
+        cloned._rep_window = self._rep_window
+        cloned._history = list(self._history)
         return cloned
+
+    def _hist_entry(self, move: Optional[Tuple[Tuple[int, int], Tuple[int, int]]], captured: bool) -> HistEntry:
+        g = self._locate_general(self._current_player)
+        in_check = g is not None and self._is_in_check(self._current_player)
+        return HistEntry(
+            key=rules_v2.position_key(self.board, self._current_player == RED),
+            in_check=in_check,
+            move=move,
+            captured=captured,
+        )
 
     def current_player(self) -> int:
         return self._current_player
@@ -187,11 +233,69 @@ class XiangqiState:
         legal = set(self.legal_actions())
         if action not in legal:
             raise ValueError(f"Illegal action {action}")
+        captured = self.board[tr][tc]
         self.board[tr][tc] = piece
         self.board[fr][fc] = "."
         self._current_player = -self._current_player
         self.move_number += 1
         self._recompute_winner()
+        if self.rules_version == RULES_V2:
+            self._after_move_v2(((fr, fc), (tr, tc)), captured != ".")
+
+    def _after_move_v2(self, move: Tuple[Tuple[int, int], Tuple[int, int]], is_capture: bool) -> None:
+        mover = -self._current_player
+        prev = self._history[-1]
+        entry = self._hist_entry(move, is_capture)
+        self._history.append(entry)
+        # Pikafish do_move(): rule60 / check10 bookkeeping.
+        gives_check = entry.in_check
+        counts = True
+        if gives_check:
+            self._check10[mover] += 1
+            counts = self._check10[mover] <= rules_v2.CHECK10_LIMIT
+        if counts:
+            if self._check10[-mover] > rules_v2.CHECK10_LIMIT and prev.in_check:
+                self._check10[-mover] += 1
+            else:
+                self.rule60 += 1
+        self._rep_window += 1
+        if is_capture:
+            self._check10 = {RED: 0, BLACK: 0}
+            self.rule60 = 0
+            self._rep_window = 0
+        if self._winner is None:
+            self._judge_v2()
+
+    def _judge_v2(self) -> None:
+        """Root-level Pikafish rule_judge: repetition, rule 60, insufficient material."""
+        stm = self._current_player
+        rep = rules_v2.judge_repetition(self._history, self._rep_window)
+        if rep is not None:
+            res, reason = rep
+            self._winner = 0 if res == rules_v2.DRAW else (stm if res == rules_v2.WIN else -stm)
+            self._terminal_reason = reason
+            return
+        if self.rule60 >= rules_v2.RULE60_LIMIT_PLIES:
+            if self.legal_actions():
+                self._winner, self._terminal_reason = 0, "rule60_draw"
+            else:
+                self._winner, self._terminal_reason = -stm, "no_legal_moves"
+            return
+        level = rules_v2.insufficient_material_level(self.board)
+        if level == "none":
+            return
+        if level == "mate":
+            legal = self.legal_actions()
+            if not legal:
+                self._winner, self._terminal_reason = -stm, "no_legal_moves"
+                return
+            for a in legal:
+                sim = self.clone()
+                sim.rules_version = RULES_V1  # plain move application for the mate probe
+                sim.apply_action(a)
+                if not sim.legal_actions():
+                    return  # a mate in one exists: not a draw yet
+        self._winner, self._terminal_reason = 0, "insufficient_material"
 
     def _locate_general(self, color: int) -> Optional[Tuple[int, int]]:
         target = "K" if color == RED else "k"
@@ -363,4 +467,6 @@ class XiangqiState:
         return f"{'/'.join(ranks)} {side}"
 
     def version_metadata(self) -> Dict[str, str]:
-        return dict(VERSION_METADATA)
+        meta = dict(VERSION_METADATA)
+        meta["rules_version"] = self.rules_version
+        return meta
