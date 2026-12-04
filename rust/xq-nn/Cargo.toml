@@ -8,3 +8,13 @@ publish = false
 
 [dependencies]
 xq-core = { path = "../xq-core" }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-22", "cuda", "tensorrt"], optional = true }
+
+[features]
+# ONNX Runtime backend (CPU / CUDA / TensorRT). The ONNX Runtime shared library is loaded at
+# run time (ORT_DYLIB_PATH); nothing is downloaded or linked at build time.
+onnx = ["dep:ort"]
+
+[dev-dependencies]
+serde_json = "1"
+xq-search = { path = "../xq-search" }

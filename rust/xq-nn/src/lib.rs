@@ -13,6 +13,9 @@
 
 use xq_core::{Position, NUM_ACTIONS, OBS_V1_LEN};
 
+#[cfg(feature = "onnx")]
+pub mod onnx;
+
 #[derive(Clone, Debug)]
 pub struct EvalOutput {
     /// Logits over all 8100 actions (only legal ones are used by the search).

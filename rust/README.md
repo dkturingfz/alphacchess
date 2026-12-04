@@ -7,9 +7,9 @@ Cargo workspace for the native engine (做法 B: Rust, Lc0-style architecture; s
 | crate | status | contents |
 |---|---|---|
 | `xq-core` | v0.1 | board, move generation, make/unmake, Zobrist keys, rules v2 (perpetual check/chase, repetition, rule 60, insufficient material) incl. search-time (`ply`-aware) judgement, `v1_15planes` encoder, perft, PyO3 bindings |
-| `xq-nn` | v0.1 | `Evaluator` trait (batched policy logits over 8100 actions + side-to-move value); `UniformEvaluator`; `RandomMlp` (seeded, untrained stand-in network) |
+| `xq-nn` | v0.2 | `Evaluator` trait (batched policy logits over 8100 actions + side-to-move value); `UniformEvaluator`; `RandomMlp` (seeded stand-in); `OnnxEvaluator` (feature `onnx`: ONNX Runtime loaded at run time, CPU / CUDA / TensorRT) |
 | `xq-search` | v0.1 | single-threaded PUCT MCTS (Lc0 defaults), minibatch gathering with collisions, in-tree rule judgement, self-play example |
-| `xq-uci` | v0.1 | UCI engine binary (Pikafish dialect: `position startpos/fen ... moves`, ICCS-style moves; `go nodes/movetime/wtime.../infinite`, `stop`); options `Visits`, `Evaluator`, `Seed`, `Hidden`, `MiniBatch` |
+| `xq-uci` | v0.1 | UCI engine binary (Pikafish dialect: `position startpos/fen ... moves`, ICCS-style moves; `go nodes/movetime/wtime.../infinite`, `stop`); options `Visits`, `Evaluator`, `Seed`, `Hidden`, `MiniBatch`, and with feature `onnx`: `WeightsFile`, `Backend`, `GpuId`, `TrtCacheDir`, `OrtLibrary` |
 
 ## Build and test
 
@@ -69,6 +69,37 @@ FEN accepts the optional Pikafish/UCI fields `<board> <side> - - <rule60> <fullm
   "two-fold = draw" shortcut is not used. No tree reuse yet (TODO: re-judge cached
   repetition verdicts when the root moves).
 - Not yet: multithreading, Dirichlet noise, WDL/MLH heads, smart pruning, time management.
+
+## ONNX backend (GPU)
+
+Model contract: `docs/nn_model_contract.md` (input `planes` [N,15,10,9]; outputs
+`policy_logits` [N,8100] and `wdl` [N,3] or `value` [N,1]; encoding versions in the model
+metadata are checked at load time).
+
+```bash
+make onnx-test        # parity vs onnxruntime-Python on generated test models (CPU)
+make xq-uci-onnx      # xq-uci with the ONNX backend
+```
+
+ONNX Runtime is loaded at run time from `ORT_DYLIB_PATH` (or the `OrtLibrary` option);
+nothing is downloaded or linked at build time. UCI usage:
+
+```
+setoption name Evaluator value onnx
+setoption name WeightsFile value /path/net.onnx
+setoption name Backend value tensorrt        # cpu | cuda | tensorrt | tensorrt-fp32
+setoption name MiniBatch value 256
+isready                                      # the network is loaded here
+```
+
+GPU setup (not yet tested on a real GPU, only the CPU path is verified):
+- an ONNX Runtime **GPU** release for CUDA 12 (Windows `onnxruntime.dll` / Linux
+  `libonnxruntime.so`), with matching CUDA 12.x and cuDNN 9 for `cuda`, plus TensorRT 10.x
+  for `tensorrt`; the ONNX Runtime release notes list the exact versions;
+- RTX 50xx (Blackwell) needs CUDA ≥ 12.8 and TensorRT ≥ 10.8. Whether the prebuilt
+  ONNX Runtime CUDA kernels cover this GPU must be checked on the machine; TensorRT builds
+  its engines for the installed GPU;
+- a requested GPU backend that cannot be created is an error, never a silent CPU fallback.
 
 ## Playing Pikafish
 

@@ -3,8 +3,15 @@
 //!
 //! Options:
 //!   Visits     default playouts per move when `go` gives no limit (also caps timed searches)
-//!   Evaluator  random_mlp | uniform  (an ONNX backend will be added here)
-//!   Seed, Hidden, MiniBatch   random_mlp parameters / search minibatch size
+//!   Evaluator  random_mlp | uniform | onnx (onnx needs the `onnx` cargo feature)
+//!   Seed, Hidden              random_mlp parameters
+//!   MiniBatch                 search minibatch = network batch size
+//!   WeightsFile               ONNX model (docs/nn_model_contract.md)
+//!   Backend                   cpu | cuda | tensorrt | tensorrt-fp32
+//!   GpuId, TrtCacheDir, OrtLibrary (ONNX Runtime shared library; default $ORT_DYLIB_PATH)
+//!
+//! The evaluator is (re)built lazily at `isready` / `go` after options change; a failure is
+//! reported as `info string error: ...` and `go` then answers `bestmove (none)`.
 //!
 //! The search runs on a worker thread so `stop` and `isready` are answered while searching.
 
@@ -26,6 +33,11 @@ struct Options {
     seed: u64,
     hidden: usize,
     minibatch: usize,
+    weights: String,
+    backend: String,
+    gpu: i32,
+    trt_cache: String,
+    ort_library: String,
 }
 
 impl Default for Options {
@@ -36,6 +48,11 @@ impl Default for Options {
             seed: 0,
             hidden: 32,
             minibatch: 16,
+            weights: String::new(),
+            backend: "cpu".into(),
+            gpu: 0,
+            trt_cache: "trt_cache".into(),
+            ort_library: String::new(),
         }
     }
 }
@@ -46,8 +63,34 @@ fn make_evaluator(o: &Options) -> Result<Box<dyn Evaluator + Send>, String> {
     match o.evaluator.as_str() {
         "random_mlp" => Ok(Box::new(RandomMlp::new(o.seed, o.hidden, o.minibatch))),
         "uniform" => Ok(Box::new(UniformEvaluator)),
+        "onnx" => make_onnx(o),
         other => Err(format!("unknown Evaluator {other}")),
     }
+}
+
+#[cfg(feature = "onnx")]
+fn make_onnx(o: &Options) -> Result<Box<dyn Evaluator + Send>, String> {
+    use xq_nn::onnx::{Backend, OnnxConfig, OnnxEvaluator};
+    if o.weights.is_empty() {
+        return Err("Evaluator onnx needs WeightsFile".into());
+    }
+    let backend = Backend::parse(&o.backend, o.gpu, std::path::Path::new(&o.trt_cache))?;
+    let ev = OnnxEvaluator::new(OnnxConfig {
+        model: o.weights.clone().into(),
+        backend,
+        batch_size: o.minibatch,
+        threads: 0,
+        dylib_path: (!o.ort_library.is_empty()).then(|| o.ort_library.clone().into()),
+    })?;
+    for (k, v) in &ev.metadata {
+        out(&format!("info string model {k} = {v}"));
+    }
+    Ok(Box::new(ev))
+}
+
+#[cfg(not(feature = "onnx"))]
+fn make_onnx(_: &Options) -> Result<Box<dyn Evaluator + Send>, String> {
+    Err("this build has no ONNX support (cargo build --release -p xq-uci --features onnx)".into())
 }
 
 fn out(line: &str) {
@@ -154,8 +197,24 @@ fn report(r: &SearchResult) {
 
 fn main() {
     let mut opts = Options::default();
-    let mut evaluator: SharedEval = Arc::new(Mutex::new(make_evaluator(&opts).unwrap()));
-    let mut eval_dirty = false;
+    let mut evaluator: Option<SharedEval> = None;
+    let mut eval_dirty = true;
+    // Build the evaluator if options changed since the last build.
+    let ensure = |opts: &Options, ev: &mut Option<SharedEval>, dirty: &mut bool| {
+        if *dirty {
+            *dirty = false;
+            *ev = match make_evaluator(opts) {
+                Ok(e) => {
+                    out(&format!("info string evaluator {}", e.name()));
+                    Some(Arc::new(Mutex::new(e)))
+                }
+                Err(e) => {
+                    out(&format!("info string error: {e}"));
+                    None
+                }
+            };
+        }
+    };
     let mut pos = Position::startpos(RulesVersion::V2);
     let stop = Arc::new(AtomicBool::new(false));
     let mut worker: Option<JoinHandle<()>> = None;
@@ -181,9 +240,19 @@ fn main() {
                 out("option name Seed type spin default 0 min 0 max 2147483647");
                 out("option name Hidden type spin default 32 min 1 max 4096");
                 out("option name MiniBatch type spin default 16 min 1 max 4096");
+                out("option name WeightsFile type string default <empty>");
+                out("option name Backend type combo default cpu var cpu var cuda var tensorrt var tensorrt-fp32");
+                out("option name GpuId type spin default 0 min 0 max 64");
+                out("option name TrtCacheDir type string default trt_cache");
+                out("option name OrtLibrary type string default <empty>");
                 out("uciok");
             }
-            "isready" => out("readyok"),
+            "isready" => {
+                if worker.is_none() {
+                    ensure(&opts, &mut evaluator, &mut eval_dirty);
+                }
+                out("readyok");
+            }
             "setoption" => {
                 // setoption name <id> value <x>
                 let name_at = toks.iter().position(|&t| t == "name");
@@ -200,6 +269,31 @@ fn main() {
                         "seed" => value.parse().map(|x| opts.seed = x).is_ok(),
                         "hidden" => value.parse().map(|x| opts.hidden = x).is_ok(),
                         "minibatch" => value.parse().map(|x| opts.minibatch = x).is_ok(),
+                        "weightsfile" => {
+                            opts.weights = if value == "<empty>" {
+                                String::new()
+                            } else {
+                                value.clone()
+                            };
+                            true
+                        }
+                        "backend" => {
+                            opts.backend = value.clone();
+                            true
+                        }
+                        "gpuid" => value.parse().map(|x| opts.gpu = x).is_ok(),
+                        "trtcachedir" => {
+                            opts.trt_cache = value.clone();
+                            true
+                        }
+                        "ortlibrary" => {
+                            opts.ort_library = if value == "<empty>" {
+                                String::new()
+                            } else {
+                                value.clone()
+                            };
+                            true
+                        }
                         _ => {
                             out(&format!("info string unknown option {name}"));
                             false
@@ -223,16 +317,15 @@ fn main() {
             }
             "go" => {
                 wait(&mut worker);
-                if eval_dirty {
-                    match make_evaluator(&opts) {
-                        Ok(e) => evaluator = Arc::new(Mutex::new(e)),
-                        Err(e) => out(&format!("info string error: {e}")),
-                    }
-                    eval_dirty = false;
-                }
+                ensure(&opts, &mut evaluator, &mut eval_dirty);
+                let Some(ev_shared) = evaluator.clone() else {
+                    out("info string error: no evaluator (see the earlier error)");
+                    out("bestmove (none)");
+                    continue;
+                };
                 let g = parse_go(&toks[1..], &pos, opts.visits);
                 stop.store(false, Ordering::Relaxed);
-                let (root, ev, stop2) = (pos.clone(), evaluator.clone(), stop.clone());
+                let (root, ev, stop2) = (pos.clone(), ev_shared, stop.clone());
                 let params = SearchParams {
                     minibatch_size: opts.minibatch,
                     ..SearchParams::default()

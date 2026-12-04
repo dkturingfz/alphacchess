@@ -3,7 +3,9 @@
 //!
 //! cargo run --release -p xq-search --example selfplay -- [--games N] [--visits V]
 //!     [--max-plies P] [--seed S] [--hidden H] [--batch B] [--temp-plies T] [--out FILE]
-//!     [--evaluator random_mlp|uniform]
+//!     [--evaluator random_mlp|uniform|onnx] [--model FILE.onnx] [--backend cpu|cuda|tensorrt]
+//!
+//! `--evaluator onnx` needs `--features onnx` and ORT_DYLIB_PATH.
 
 use std::io::Write;
 use std::time::Instant;
@@ -23,6 +25,32 @@ fn arg<T: std::str::FromStr>(args: &[String], name: &str, default: T) -> T {
         .unwrap_or(default)
 }
 
+#[cfg(feature = "onnx")]
+fn onnx_evaluator(args: &[String], batch: usize) -> Box<dyn Evaluator> {
+    use xq_nn::onnx::{Backend, OnnxConfig, OnnxEvaluator};
+    let model: String = arg(args, "--model", String::new());
+    let backend: String = arg(args, "--backend", "cpu".to_string());
+    let backend = Backend::parse(
+        &backend,
+        arg(args, "--gpu", 0),
+        std::path::Path::new("trt_cache"),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let cfg = OnnxConfig {
+        model: model.into(),
+        backend,
+        batch_size: batch,
+        threads: 0,
+        dylib_path: None,
+    };
+    Box::new(OnnxEvaluator::new(cfg).unwrap_or_else(|e| panic!("{e}")))
+}
+
+#[cfg(not(feature = "onnx"))]
+fn onnx_evaluator(_: &[String], _: usize) -> Box<dyn Evaluator> {
+    panic!("built without ONNX support: add --features onnx")
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let games: usize = arg(&args, "--games", 1);
@@ -39,6 +67,7 @@ fn main() {
     let mut net: Box<dyn Evaluator> = match evaluator.as_str() {
         "uniform" => Box::new(UniformEvaluator),
         "random_mlp" => Box::new(RandomMlp::new(seed, hidden, batch)),
+        "onnx" => onnx_evaluator(&args, batch),
         other => panic!("unknown --evaluator {other}"),
     };
     let params = SearchParams::default();

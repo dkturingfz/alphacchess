@@ -5,7 +5,7 @@ validate: validate-fen-assets
 validate-fen-assets:
 	python scripts/check_fen_assets.py
 
-.PHONY: rust-test rust-python crosscheck-rust selfplay-smoke xq-uci match-pikafish
+.PHONY: rust-test rust-python crosscheck-rust selfplay-smoke xq-uci match-pikafish onnx-test xq-uci-onnx
 
 # Rust core: unit/integration tests (incl. perft(4) in release)
 rust-test:
@@ -31,3 +31,14 @@ xq-uci:
 # Development match vs Pikafish (needs PIKAFISH_PATH); not a milestone benchmark
 match-pikafish: xq-uci
 	python scripts/match_uci.py --pairs 5 --a-go "nodes 800" --b-go "depth 1"
+
+# ONNX backend parity tests (needs: pip install onnx onnxruntime). ORT_DYLIB_PATH defaults to
+# the library shipped in the onnxruntime Python package.
+ORT_DYLIB_PATH ?= $(shell python scripts/ort_dylib_path.py 2>/dev/null)
+onnx-test:
+	python scripts/make_test_onnx_model.py --out rust/target/onnx_test
+	cd rust && ORT_DYLIB_PATH="$(ORT_DYLIB_PATH)" cargo test -p xq-nn --features onnx
+
+# UCI engine with the ONNX backend
+xq-uci-onnx:
+	cd rust && cargo build --release -p xq-uci --features onnx

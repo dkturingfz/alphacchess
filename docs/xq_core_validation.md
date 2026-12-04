@@ -82,3 +82,17 @@ Python 全量测试：77 项通过，1 项跳过（需要 `PIKAFISH_PATH`）。
 - 唯一一胜是皮卡鱼长将判负，Python 参照实现给出同样结论。皮卡鱼自己在 depth 10 时把它在那一步走的着法评为 `mate -1`，会避开；depth 1 时看不到第 3 次重复。也就是说，裁判结论与皮卡鱼自身的规则一致，这一胜只是因为皮卡鱼搜索太浅。
 
 用的皮卡鱼版本：`Pikafish dev-20261202-9a3bab4f`，Threads 1，Hash 16。
+
+## xq-nn v0.2：ONNX Runtime 后端（2026-12-04）
+
+- `OnnxEvaluator`（cargo feature `onnx`，`ort` 2.0.0-rc.15）：ONNX Runtime 的共享库在运行时加载，支持 CPU、CUDA、TensorRT（FP16 或 FP32）三种后端。超过批大小的输入会分块送入。
+- 模型约定见 `docs/nn_model_contract.md`。加载模型时检查其中的编码版本，不一致就拒绝加载。
+- `xq-uci` 用 `--features onnx` 编译后可以加载 ONNX 模型；自对弈示例也加了 `--evaluator onnx`。
+
+| # | 验收标准 | 结果 |
+|---|---|---|
+| 1 | Rust（编码 + ort）的输出与 Python onnxruntime（参照编码）一致：12 个局面，批大小 5（会触发分块），`wdl` 和 `value` 两种输出头 | 通过：policy 最大误差 < 1e-4，估值误差 < 1e-5（ONNX Runtime 1.29，CPU） |
+| 2 | 元数据中编码版本不一致的模型被拒绝 | 通过 |
+| 3 | 搜索能跑在 ONNX 评估器上；xq-uci 在 CPU 后端出着合法；请求 CUDA 但运行时不支持时明确报错，不会退回 CPU | 通过 |
+
+尚未验证：CUDA 和 TensorRT 后端都没有在真实 GPU 上跑过（本容器没有 GPU，并且按你的要求暂不在本机测试）。

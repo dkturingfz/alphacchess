@@ -9,3 +9,6 @@ publish = false
 [dependencies]
 xq-core = { path = "../xq-core" }
 xq-nn = { path = "../xq-nn" }
+
+[features]
+onnx = ["xq-nn/onnx"]
