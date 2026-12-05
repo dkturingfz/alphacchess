@@ -88,3 +88,36 @@ def test_game_vs_pikafish_ends_with_agreed_verdict():
     finally:
         a.close()
         pf.close()
+
+
+@pytest.fixture
+def hanging_engine(tmp_path):
+    """A UCI engine that never answers `go` (like a search thread that died silently)."""
+    p = tmp_path / "hanging_engine.py"
+    p.write_text(textwrap.dedent("""
+        import sys
+        for line in sys.stdin:
+            c = line.split()
+            if not c: continue
+            if c[0] == "uci": print("id name hang"); print("uciok", flush=True)
+            elif c[0] == "isready": print("readyok", flush=True)
+            elif c[0] == "quit": break
+    """))
+    return f"{sys.executable} {p}"
+
+
+@needs_xq_uci
+def test_hanging_engine_times_out_loses_and_restarts(hanging_engine):
+    good = UciEngine(str(XQ_UCI))
+    hang = UciEngine(hanging_engine, timeout=1.0)
+    try:
+        g = play_game(good, hang, "nodes 20", "nodes 20", [], max_plies=50)
+        assert g.result == "1-0" and g.reason.startswith("engine_error") and "no output for 1 s" in g.reason
+        assert not hang.alive()  # killed, not left hanging
+        hang.restart()
+        assert hang.alive() and hang.name == "hang"
+        g = play_game(hang, good, "nodes 20", "nodes 20", [], max_plies=50)
+        assert g.result == "0-1" and g.reason.startswith("engine_error")
+    finally:
+        good.close()
+        hang.close()

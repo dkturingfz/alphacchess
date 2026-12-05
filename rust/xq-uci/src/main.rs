@@ -13,12 +13,18 @@
 //! The evaluator is (re)built lazily at `isready` / `go` after options change; a failure is
 //! reported as `info string error: ...` and `go` then answers `bestmove (none)`.
 //!
-//! The search runs on a worker thread so `stop` and `isready` are answered while searching.
+//! The search runs on one long-lived worker thread so `stop` and `isready` are answered while
+//! searching. It must be the same thread every time: ONNX Runtime's CUDA provider keeps a
+//! per-thread context (~10 MB of GPU memory) for every thread that ever ran the session, so a
+//! new thread per `go` exhausts GPU memory after a few thousand moves. If a search panics (e.g.
+//! inference fails), the worker survives: it answers `info string error: ...` and
+//! `bestmove (none)`, and the evaluator is rebuilt at the next `go`.
 
 use std::io::{self, BufRead, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use xq_core::{decode_action, iccs_to_move, move_to_iccs, Position, RulesVersion, START_FEN};
@@ -58,6 +64,95 @@ impl Default for Options {
 }
 
 type SharedEval = Arc<Mutex<Box<dyn Evaluator + Send>>>;
+
+/// One `go` for the search worker.
+struct Job {
+    root: Position,
+    go: GoLimits,
+    params: SearchParams,
+    ev: SharedEval,
+    stop: Arc<AtomicBool>,
+}
+
+/// The single search thread (see the module docs for why it is never replaced).
+struct Worker {
+    jobs: mpsc::Sender<Job>,
+    done: mpsc::Receiver<()>,
+    busy: bool,
+    /// Set when a search panicked: the evaluator is rebuilt before the next search.
+    failed: Arc<AtomicBool>,
+}
+
+impl Worker {
+    fn spawn() -> Worker {
+        let (jobs, rx) = mpsc::channel::<Job>();
+        let (done_tx, done) = mpsc::channel();
+        let failed = Arc::new(AtomicBool::new(false));
+        let failed2 = failed.clone();
+        std::thread::Builder::new()
+            .name("search".into())
+            .spawn(move || {
+                for job in rx {
+                    if let Err(e) = catch_unwind(AssertUnwindSafe(|| search(&job))) {
+                        let msg = e
+                            .downcast_ref::<String>()
+                            .map(String::as_str)
+                            .or_else(|| e.downcast_ref::<&str>().copied())
+                            .unwrap_or("unknown panic");
+                        out(&format!("info string error: search failed: {}", msg.replace('\n', " ")));
+                        out("bestmove (none)");
+                        failed2.store(true, Ordering::SeqCst);
+                    }
+                    if done_tx.send(()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("cannot start the search thread");
+        Worker {
+            jobs,
+            done,
+            busy: false,
+            failed,
+        }
+    }
+
+    fn start(&mut self, job: Job) {
+        self.wait();
+        self.jobs.send(job).expect("search thread is gone");
+        self.busy = true;
+    }
+
+    /// Block until the running search (if any) has printed its bestmove.
+    fn wait(&mut self) {
+        if self.busy {
+            let _ = self.done.recv();
+            self.busy = false;
+        }
+    }
+}
+
+fn search(job: &Job) {
+    let root = &job.root;
+    if root.outcome().is_some() || root.legal_actions().is_empty() {
+        out("info string root position is terminal");
+        out("bestmove (none)");
+        return;
+    }
+    let deadline = job.go.movetime.map(|d| Instant::now() + d);
+    let limits = Limits {
+        visits: job.go.visits,
+        deadline,
+        stop: Some(&job.stop),
+    };
+    let mut ev = job.ev.lock().unwrap_or_else(|p| p.into_inner());
+    let r = Search::new(root, job.params.clone()).run_limited(ev.as_mut(), &limits);
+    report(&r);
+    match r.best_action {
+        Some(a) => out(&format!("bestmove {}", iccs(a))),
+        None => out("bestmove (none)"),
+    }
+}
 
 fn make_evaluator(o: &Options) -> Result<Box<dyn Evaluator + Send>, String> {
     match o.evaluator.as_str() {
@@ -203,6 +298,7 @@ fn main() {
     let ensure = |opts: &Options, ev: &mut Option<SharedEval>, dirty: &mut bool| {
         if *dirty {
             *dirty = false;
+            *ev = None; // release the old session (e.g. its GPU memory) before building a new one
             *ev = match make_evaluator(opts) {
                 Ok(e) => {
                     out(&format!("info string evaluator {}", e.name()));
@@ -217,12 +313,7 @@ fn main() {
     };
     let mut pos = Position::startpos(RulesVersion::V2);
     let stop = Arc::new(AtomicBool::new(false));
-    let mut worker: Option<JoinHandle<()>> = None;
-    let wait = |w: &mut Option<JoinHandle<()>>| {
-        if let Some(h) = w.take() {
-            let _ = h.join();
-        }
-    };
+    let mut worker = Worker::spawn();
 
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else { break };
@@ -248,7 +339,7 @@ fn main() {
                 out("uciok");
             }
             "isready" => {
-                if worker.is_none() {
+                if !worker.busy {
                     ensure(&opts, &mut evaluator, &mut eval_dirty);
                 }
                 out("readyok");
@@ -305,18 +396,22 @@ fn main() {
                 }
             }
             "ucinewgame" => {
-                wait(&mut worker);
+                worker.wait();
                 pos = Position::startpos(RulesVersion::V2);
             }
             "position" => {
-                wait(&mut worker);
+                worker.wait();
                 match parse_position(&toks[1..]) {
                     Ok(p) => pos = p,
                     Err(e) => out(&format!("info string error: {e}")),
                 }
             }
             "go" => {
-                wait(&mut worker);
+                worker.wait();
+                if worker.failed.swap(false, Ordering::SeqCst) {
+                    out("info string rebuilding the evaluator after a failed search");
+                    eval_dirty = true;
+                }
                 ensure(&opts, &mut evaluator, &mut eval_dirty);
                 let Some(ev_shared) = evaluator.clone() else {
                     out("info string error: no evaluator (see the earlier error)");
@@ -325,39 +420,25 @@ fn main() {
                 };
                 let g = parse_go(&toks[1..], &pos, opts.visits);
                 stop.store(false, Ordering::Relaxed);
-                let (root, ev, stop2) = (pos.clone(), ev_shared, stop.clone());
                 let params = SearchParams {
                     minibatch_size: opts.minibatch,
                     ..SearchParams::default()
                 };
-                worker = Some(std::thread::spawn(move || {
-                    if root.outcome().is_some() || root.legal_actions().is_empty() {
-                        out("info string root position is terminal");
-                        out("bestmove (none)");
-                        return;
-                    }
-                    let deadline = g.movetime.map(|d| Instant::now() + d);
-                    let limits = Limits {
-                        visits: g.visits,
-                        deadline,
-                        stop: Some(&stop2),
-                    };
-                    let mut ev = ev.lock().unwrap();
-                    let r = Search::new(&root, params).run_limited(ev.as_mut(), &limits);
-                    report(&r);
-                    match r.best_action {
-                        Some(a) => out(&format!("bestmove {}", iccs(a))),
-                        None => out("bestmove (none)"),
-                    }
-                }));
+                worker.start(Job {
+                    root: pos.clone(),
+                    go: g,
+                    params,
+                    ev: ev_shared,
+                    stop: stop.clone(),
+                });
             }
             "stop" => {
                 stop.store(true, Ordering::Relaxed);
-                wait(&mut worker);
+                worker.wait();
             }
             "quit" => {
                 stop.store(true, Ordering::Relaxed);
-                wait(&mut worker);
+                worker.wait();
                 break;
             }
             "d" => out(&format!("info string fen {}", pos.to_fen())),
@@ -365,5 +446,5 @@ fn main() {
         }
     }
     stop.store(true, Ordering::Relaxed);
-    wait(&mut worker);
+    worker.wait();
 }

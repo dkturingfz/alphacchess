@@ -78,6 +78,10 @@ def main() -> int:
             for a_is_red in (True, False):
                 red, black = (a, b) if a_is_red else (b, a)
                 red_go, black_go = (args.a_go, args.b_go) if a_is_red else (args.b_go, args.a_go)
+                for e in (a, b):  # an engine that crashed or hung (killed) loses one game, not the match
+                    if not e.alive():
+                        print(f"restarting {e.name} (exit code {e.proc.returncode})", file=sys.stderr)
+                        e.restart()
                 g = play_game(red, black, red_go, black_go, opening, args.max_plies, prefer_rust, args.keep_info)
                 pts_red = {"1-0": 1.0, "0-1": 0.0}.get(g.result, 0.5)
                 pts_a = pts_red if a_is_red else 1.0 - pts_red

@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import math
 import os
+import queue
 import random
 import shlex
 import subprocess
+import threading
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence
 
@@ -31,18 +33,35 @@ class EngineError(RuntimeError):
 
 
 class UciEngine:
-    def __init__(self, command: str, options: Optional[Dict[str, str]] = None, cwd: Optional[str] = None):
+    """A UCI engine process. Every read waits at most ``timeout`` seconds for the next line:
+    an engine that stops answering (crashed search thread, deadlock) is killed and raises
+    EngineError instead of blocking a match or a data generator forever; ``restart()`` brings it
+    back with the same options."""
+
+    DEFAULT_TIMEOUT = 600.0  # seconds without any output line
+
+    def __init__(self, command: str, options: Optional[Dict[str, str]] = None, cwd: Optional[str] = None,
+                 timeout: Optional[float] = DEFAULT_TIMEOUT):
         argv = shlex.split(command)
         if cwd is None and os.path.isfile(argv[0]):
             cwd = os.path.dirname(os.path.abspath(argv[0]))  # Pikafish loads its net from cwd
             argv[0] = os.path.abspath(argv[0])
         self.command = command
-        self.proc = subprocess.Popen(
-            argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            text=True, bufsize=1, cwd=cwd,
-        )
+        self._argv, self._cwd = argv, cwd
+        self.timeout = timeout
         self.name = command
         self.options = dict(options or {})
+        self._start()
+
+    def _start(self) -> None:
+        self.proc = subprocess.Popen(
+            self._argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, bufsize=1, cwd=self._cwd,
+        )
+        # A reader thread feeds a queue so reads can time out (portable; select() does not
+        # work on Windows pipes). None marks end of output.
+        self._lines: "queue.Queue[Optional[str]]" = queue.Queue()
+        threading.Thread(target=self._pump, args=(self.proc.stdout, self._lines), daemon=True).start()
         self.send("uci")
         for line in self.read_until("uciok"):
             if line.startswith("id name "):
@@ -59,14 +78,38 @@ class UciEngine:
         except (BrokenPipeError, OSError) as e:
             raise EngineError(f"{self.name}: cannot write ({e})") from e
 
+    @staticmethod
+    def _pump(stdout, lines: "queue.Queue[Optional[str]]") -> None:
+        try:
+            for line in stdout:
+                lines.put(line.rstrip("\n"))
+        except (OSError, ValueError):
+            pass
+        lines.put(None)
+
+    def alive(self) -> bool:
+        return self.proc.poll() is None
+
+    def restart(self) -> None:
+        """Kill the process if needed and start a fresh one with the same options."""
+        self.close()
+        self._start()
+
     def read_until(self, prefix: str) -> List[str]:
-        assert self.proc.stdout is not None
         lines: List[str] = []
         while True:
-            line = self.proc.stdout.readline()
-            if not line:
+            try:
+                line = self._lines.get(timeout=self.timeout)
+            except queue.Empty:
+                self.proc.kill()
+                try:
+                    self.proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    pass
+                raise EngineError(f"{self.name}: no output for {self.timeout:.0f} s while waiting for "
+                                  f"'{prefix}' (engine killed)") from None
+            if line is None:
                 raise EngineError(f"{self.name}: exited unexpectedly")
-            line = line.rstrip("\n")
             lines.append(line)
             if line.startswith(prefix):
                 return lines
@@ -102,6 +145,10 @@ class UciEngine:
             self.proc.wait(timeout=5)
         except Exception:
             self.proc.kill()
+            try:
+                self.proc.wait(timeout=5)
+            except Exception:
+                pass
 
 
 class Referee:
@@ -183,8 +230,12 @@ def play_game(
     for m in opening:
         ref.play(m)
         rec.moves.append(m)
-    for e in (red, black):
-        e.new_game()
+    for e, loss in ((red, "0-1"), (black, "1-0")):
+        try:
+            e.new_game()
+        except EngineError as err:
+            rec.result, rec.reason = loss, f"engine_error: {err}"
+            return rec
     while True:
         if ref.is_terminal():
             r = ref.red_return()
