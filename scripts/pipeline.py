@@ -20,6 +20,11 @@ Machine-specific paths come from the command line or environment only:
   --xq-uci                         engine binary (default rust/target/release/xq-uci, built
                                    with `cargo build --release -p xq-uci --features onnx` if
                                    missing and cargo is available)
+
+Stages can run on different machines, in order (docs/pipeline.md): preflight only checks what
+the selected stages need (e.g. `--stages train` needs neither Pikafish nor xq-uci), each stage
+refuses to start without the previous stage's output, and each machine's preflight is kept in
+preflight-<stage>.json for the report.
 """
 
 from __future__ import annotations
@@ -179,77 +184,115 @@ def teacher_speed(pikafish: str, label_go: str, multipv: int) -> float:
         e.close()
 
 
-def preflight(cfg: dict, args, run_dir: Path, log: Log) -> dict:
-    info: Dict[str, object] = {"python": sys.version.split()[0], "platform": platform.platform(),
-                               "cpu_count": os.cpu_count()}
+WORK_STAGES = ["generate", "train", "eval"]  # the stages with machine requirements
+
+
+def checked_stages(stages: List[str]) -> List[str]:
+    """Work stages whose requirements preflight checks: the selected ones; all of them when
+    preflight runs alone (`--stages preflight`, the full check of a one-machine setup)."""
+    work = [s for s in WORK_STAGES if s in stages]
+    return work if work or stages != ["preflight"] else list(WORK_STAGES)
+
+
+def preflight(cfg: dict, args, stages: List[str], run_dir: Path, log: Log) -> dict:
+    """Check this machine for the selected stages only: generate needs Pikafish; train needs
+    PyTorch and onnx; eval needs Pikafish, xq-uci and an ONNX Runtime library."""
+    check = checked_stages(stages)
+    info: Dict[str, object] = {"checked_for": check, "host": platform.node(), "python": sys.version.split()[0],
+                               "platform": platform.platform(), "cpu_count": os.cpu_count()}
     problems: List[str] = []
     # Python packages
-    try:
-        import torch
+    if "train" in check:
+        try:
+            import torch
 
-        info["torch"] = torch.__version__
-        info["cuda"] = torch.cuda.is_available()
-        if torch.cuda.is_available():
-            info["gpu"] = torch.cuda.get_device_name(0)
-            info["gpu_bf16"] = torch.cuda.is_bf16_supported()
-        elif args.device in ("auto", "cuda"):
-            log("warning: PyTorch has no CUDA: training will run on the CPU (slow)")
-    except ImportError:
-        problems.append("PyTorch is not installed (pip install torch; CUDA 12.8+ build for RTX 50xx)")
-    for mod in ("numpy", "onnx", "onnxruntime"):
+            info["torch"] = torch.__version__
+            info["cuda"] = torch.cuda.is_available()
+            if torch.cuda.is_available():
+                info["gpu"] = torch.cuda.get_device_name(0)
+                info["gpu_bf16"] = torch.cuda.is_bf16_supported()
+            elif args.device in ("auto", "cuda"):
+                log("warning: PyTorch has no CUDA: training will run on the CPU (slow)")
+        except ImportError:
+            problems.append("PyTorch is not installed (pip install torch; CUDA 12.8+ build for RTX 50xx)")
+    mods = (["numpy", "onnx"] if "train" in check else []) + (["onnxruntime"] if "eval" in check else [])
+    for mod in mods:
         try:
             __import__(mod)
         except ImportError:
             problems.append(f"Python package {mod} missing (pip install {mod})")
-    try:
-        import xq_core  # noqa: F401
+    if "generate" in check or "train" in check:
+        try:
+            import xq_core  # noqa: F401
 
-        info["xq_core"] = True
-    except ImportError:
-        info["xq_core"] = False
-        log("warning: xq_core extension not installed (make rust-python); refereeing and data encoding "
-            "fall back to the slow Python reference")
+            info["xq_core"] = True
+        except ImportError:
+            info["xq_core"] = False
+            log("warning: xq_core extension not installed (make rust-python); refereeing and data encoding "
+                "fall back to the slow Python reference")
     # engines
-    pikafish = args.pikafish or os.environ.get("PIKAFISH_PATH", "")
-    if not pikafish or not os.path.isfile(pikafish):
-        problems.append("Pikafish not found: pass --pikafish or set PIKAFISH_PATH")
+    pikafish = ""
+    if "generate" in check or "eval" in check:
+        pikafish = args.pikafish or os.environ.get("PIKAFISH_PATH", "")
+        if not pikafish or not os.path.isfile(pikafish):
+            problems.append("Pikafish not found: pass --pikafish or set PIKAFISH_PATH")
     if problems:
         raise PipelineError("preflight failed:\n  - " + "\n  - ".join(problems))
-    info["pikafish"] = pikafish
-    ort_lib, kind = find_ort_lib(args.ort_lib, log)
-    info["ort_lib"], info["ort_lib_kind"] = ort_lib, kind
-    xq_uci = ensure_xq_uci(args.xq_uci, log)
-    info["xq_uci"] = xq_uci
-    backend = args.backend or cfg["eval"]["backend"]
-    err = probe_backend(xq_uci, ort_lib, backend, cfg["eval"]["minibatch"], run_dir, log)
-    if err and backend != "cpu":
-        log(f"warning: backend {backend} unusable ({err}); evaluation falls back to cpu")
-        info["backend_error"] = err
-        backend = "cpu"
+    if pikafish:
+        info["pikafish"] = pikafish
+    if "eval" in check:
+        ort_lib, kind = find_ort_lib(args.ort_lib, log)
+        info["ort_lib"], info["ort_lib_kind"] = ort_lib, kind
+        xq_uci = ensure_xq_uci(args.xq_uci, log)
+        info["xq_uci"] = xq_uci
+        backend = args.backend or cfg["eval"]["backend"]
         err = probe_backend(xq_uci, ort_lib, backend, cfg["eval"]["minibatch"], run_dir, log)
-    if err:
-        raise PipelineError(f"xq-uci cannot run the ONNX test model: {err}")
-    info["eval_backend"] = backend
-    # estimates
-    g = cfg["generate"]
-    workers = args.workers or max(1, (os.cpu_count() or 2) - 1)
-    sec = teacher_speed(pikafish, g["label_go"], g["label_multipv"])
-    positions = g["games"] * POSITIONS_PER_GAME
-    info.update(
-        {
-            "generate_workers": workers,
-            "teacher_ms_per_position": round(sec * 1000, 1),
-            "estimated_positions": positions,
-            "estimated_generate_hours": round(positions * sec / workers / 3600, 1),
-            "estimated_data_gb": round(positions * BYTES_PER_POSITION / 1e9, 2),
-        }
-    )
-    free = shutil.disk_usage(run_dir).free
-    info["disk_free_gb"] = round(free / 1e9, 1)
-    if free < positions * BYTES_PER_POSITION * 1.5:
-        raise PipelineError(f"not enough disk space: ~{info['estimated_data_gb']} GB needed, {info['disk_free_gb']} GB free")
+        if err and backend != "cpu":
+            log(f"warning: backend {backend} unusable ({err}); evaluation falls back to cpu")
+            info["backend_error"] = err
+            backend = "cpu"
+            err = probe_backend(xq_uci, ort_lib, backend, cfg["eval"]["minibatch"], run_dir, log)
+        if err:
+            raise PipelineError(f"xq-uci cannot run the ONNX test model: {err}")
+        info["eval_backend"] = backend
+    if "generate" in check:  # estimates
+        g = cfg["generate"]
+        workers = args.workers or max(1, (os.cpu_count() or 2) - 1)
+        sec = teacher_speed(pikafish, g["label_go"], g["label_multipv"])
+        positions = g["games"] * POSITIONS_PER_GAME
+        info.update(
+            {
+                "generate_workers": workers,
+                "teacher_ms_per_position": round(sec * 1000, 1),
+                "estimated_positions": positions,
+                "estimated_generate_hours": round(positions * sec / workers / 3600, 1),
+                "estimated_data_gb": round(positions * BYTES_PER_POSITION / 1e9, 2),
+            }
+        )
+        free = shutil.disk_usage(run_dir).free
+        info["disk_free_gb"] = round(free / 1e9, 1)
+        if free < positions * BYTES_PER_POSITION * 1.5:
+            raise PipelineError(f"not enough disk space: ~{info['estimated_data_gb']} GB needed, "
+                                f"{info['disk_free_gb']} GB free")
     log("preflight: " + json.dumps(info, ensure_ascii=False))
     return info
+
+
+def require_complete_data(cfg: dict, run_dir: Path) -> None:
+    """train must not silently learn from partial data (e.g. an incomplete copy from another machine)."""
+    m = run_dir / "data" / "manifest.json"
+    if not m.exists():
+        raise PipelineError(f"train needs the generated data: run the generate stage first, or copy "
+                            f"<run>/data from the machine that generated it to {run_dir / 'data'}")
+    mm = json.loads(m.read_text())
+    want = cfg["generate"]["games"]
+    if mm.get("status") != "complete" or mm.get("games") != want:
+        raise PipelineError(f"data in {m.parent} is not complete (status {mm.get('status')}, "
+                            f"{mm.get('games')}/{want} games): finish the generate stage first")
+    missing = [s for s in mm.get("position_shards", []) + mm.get("game_shards", []) if not (m.parent / s).exists()]
+    if missing:
+        raise PipelineError(f"{len(missing)} data shards listed in the manifest are missing from {m.parent} "
+                            f"(e.g. {missing[0]}): the copy is incomplete")
 
 
 # ---------------------------------------------------------------------------- stages
@@ -280,6 +323,7 @@ def stage_train(cfg: dict, args, run_dir: Path, log: Log) -> Path:
     if onnx:
         log(f"train: {onnx[-1].name} exists, skipped")
         return onnx[-1]
+    require_complete_data(cfg, run_dir)
     cmd = [PY, str(ROOT / "scripts" / "train_distill.py"), "--data", str(run_dir / "data"), "--out", str(out),
            "--net", t.pop("net"), "--device", args.device]
     for k, v in t.items():
@@ -317,6 +361,10 @@ def stage_eval(cfg: dict, info: dict, model: Path, run_dir: Path, log: Log, forc
 
 def stage_report(cfg: dict, info: dict, run_dir: Path, log: Log) -> dict:
     rep: Dict[str, object] = {"config_name": cfg["name"], "config_hash": cfg["_hash"], "preflight": info}
+    machines = {s: json.loads((run_dir / f"preflight-{s}.json").read_text())
+                for s in WORK_STAGES if (run_dir / f"preflight-{s}.json").exists()}
+    if machines:
+        rep["machines"] = machines
     m = run_dir / "data" / "manifest.json"
     if m.exists():
         mm = json.loads(m.read_text())
@@ -349,6 +397,9 @@ def stage_report(cfg: dict, info: dict, run_dir: Path, log: Log) -> dict:
         md += [f"- train: step {last.get('step')}; last val KL {last.get('val_policy_kl')}, val top-1 {last.get('val_policy_top1')}"]
         if best:
             md += [f"- best val KL {best['val_policy_kl']} at step {best['step']}"]
+    for s, m in machines.items():
+        hw = m.get("gpu") if s == "train" and m.get("cuda") else f"{m.get('cpu_count')} CPUs"
+        md += [f"- {s} ran on {m.get('host') or '?'} ({hw})"]
     md += ["", "| vs Pikafish | games | W-D-L | score | Elo (95%) |", "|---|---|---|---|---|"]
     for e in evals:
         w = e["wdl"]
@@ -392,8 +443,11 @@ def main() -> int:
     log(f"pipeline {cfg['name']} (config {cfg['_hash']}), stages {stages}, output {run_dir}")
     t0 = time.time()
     try:
-        info = preflight(cfg, args, run_dir, log)  # always: other stages need its paths
+        info = preflight(cfg, args, stages, run_dir, log)  # always: other stages need its paths
         (run_dir / "preflight.json").write_text(json.dumps(info, indent=2, ensure_ascii=False))
+        for s in WORK_STAGES:  # which machine ran which stage, for the report
+            if s in stages:
+                (run_dir / f"preflight-{s}.json").write_text(json.dumps(info, indent=2, ensure_ascii=False))
         model: Optional[Path] = None
         if "generate" in stages:
             stage_generate(cfg, info, run_dir, log)
@@ -403,7 +457,9 @@ def main() -> int:
             if model is None:
                 found = sorted((run_dir / "train").glob(f"xq_*_s{cfg['train']['steps']}.onnx"))
                 if not found:
-                    raise PipelineError("eval needs a trained model: run the train stage first")
+                    raise PipelineError("eval needs a trained model: run the train stage first, or copy "
+                                        f"<run>/train/xq_*_s{cfg['train']['steps']}.onnx (and train_log.jsonl, "
+                                        f"run.json for the report) to {run_dir / 'train'}")
                 model = found[-1]
             stage_eval(cfg, info, model, run_dir, log, args.force_eval)
         if "report" in stages:
