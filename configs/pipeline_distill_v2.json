@@ -1,0 +1,52 @@
+{
+  "name": "distill_v2_15x192",
+  "description": "Second round: fresh Pikafish distillation data (seed 2, same settings as v1) -> 15x192 net -> matches vs Pikafish. Stages may run on different machines (docs/pipeline.md). Machine-specific paths (Pikafish, ONNX Runtime) come from the command line or environment, never from this file.",
+  "generate": {
+    "games": 150000,
+    "seed": 2,
+    "label_go": "nodes 20000",
+    "label_multipv": 8,
+    "label_fraction": 1.0,
+    "play_go": "nodes 5000",
+    "opening_random_plies": 2,
+    "sample_plies": 20,
+    "sample_multipv": 4,
+    "sample_tau": 0.08,
+    "sample_max_drop": 0.15,
+    "max_plies": 300,
+    "hash_mb": 64
+  },
+  "train": {
+    "net": "15x192",
+    "steps": 100000,
+    "batch_size": 1024,
+    "lr": 0.001,
+    "lr_final_frac": 0.1,
+    "warmup_steps": 1000,
+    "weight_decay": 0.0001,
+    "value_weight": 1.0,
+    "val_permille": 20,
+    "val_batches": 50,
+    "eval_every": 2000,
+    "log_every": 200,
+    "ckpt_every": 10000,
+    "shuffle_buffer": 200000,
+    "loader_workers": 8,
+    "seed": 0
+  },
+  "eval": {
+    "visits": 800,
+    "minibatch": 64,
+    "backend": "cuda",
+    "pairs": 50,
+    "opening_plies": 2,
+    "max_plies": 300,
+    "seed": 7,
+    "opponents": [
+      "depth 1",
+      "depth 3",
+      "depth 5",
+      "nodes 20000"
+    ]
+  }
+}
