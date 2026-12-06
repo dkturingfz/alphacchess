@@ -1,0 +1,41 @@
+{
+  "name": "distill_v2_pooled_15x192",
+  "description": "Second round, pooled data: 15x192 net trained on the v1 (seed 1) and v2 (seed 2) Pikafish distillation datasets together (300k games, ~51M positions), then matches vs Pikafish. Both source runs must be complete under the same --root (copy runs/<source>/data from the machine that generated it). Machine-specific paths come from the command line or environment, never from this file.",
+  "data_from": [
+    "distill_v1_10x128",
+    "distill_v2_15x192"
+  ],
+  "train": {
+    "net": "15x192",
+    "steps": 150000,
+    "batch_size": 1024,
+    "lr": 0.001,
+    "lr_final_frac": 0.1,
+    "warmup_steps": 1000,
+    "weight_decay": 0.0001,
+    "value_weight": 1.0,
+    "val_permille": 20,
+    "val_batches": 50,
+    "eval_every": 2000,
+    "log_every": 200,
+    "ckpt_every": 10000,
+    "shuffle_buffer": 200000,
+    "loader_workers": 8,
+    "seed": 0
+  },
+  "eval": {
+    "visits": 800,
+    "minibatch": 64,
+    "backend": "cuda",
+    "pairs": 50,
+    "opening_plies": 2,
+    "max_plies": 300,
+    "seed": 7,
+    "opponents": [
+      "depth 1",
+      "depth 3",
+      "depth 5",
+      "nodes 20000"
+    ]
+  }
+}

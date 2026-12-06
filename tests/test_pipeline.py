@@ -30,7 +30,8 @@ def _cfg(tmp_path, name="t", **over):
 def test_versioned_configs_parse():
     for p in (ROOT / "configs").glob("pipeline_*.json"):
         cfg = json.loads(p.read_text())
-        assert {"name", "generate", "train", "eval"} <= set(cfg), p
+        assert {"name", "train", "eval"} <= set(cfg), p
+        assert ("generate" in cfg) != ("data_from" in cfg), p
         assert cfg["eval"]["opponents"], p
 
 
@@ -95,6 +96,59 @@ def test_checked_stages():
     assert pipeline.checked_stages(["preflight", "train"]) == ["train"]
     assert pipeline.checked_stages(["eval", "report"]) == ["eval"]
     assert pipeline.checked_stages(["report"]) == []
+    pooled = {"data_from": ["x", "y"]}  # trains on other runs' data: nothing to generate
+    assert pipeline.checked_stages(["preflight"], pooled) == ["train", "eval"]
+    assert pipeline.checked_stages(pipeline.STAGES, pooled) == ["train", "eval"]
+    assert pipeline.checked_stages(["generate"], pooled) == []
+
+
+def _pooled_cfg(tmp_path, sources, name="pooled"):
+    cfg = json.loads((ROOT / "configs" / "pipeline_smoke.json").read_text())
+    del cfg["generate"]
+    cfg.update(name=name, data_from=sources)
+    p = tmp_path / f"{name}.json"
+    p.write_text(json.dumps(cfg))
+    return p
+
+
+def test_data_from_config_is_validated(tmp_path):
+    root = tmp_path / "runs"
+    for bad, msg in (([], "non-empty list"), (["a", "a"], "distinct"), (["pooled"], "distinct")):
+        r = _pipe("--config", _pooled_cfg(tmp_path, bad), "--root", root, "--stages", "report")
+        assert r.returncode != 0 and msg in r.stderr, r.stderr
+    both = json.loads(_pooled_cfg(tmp_path, ["a"]).read_text())
+    both["generate"] = json.loads((ROOT / "configs" / "pipeline_smoke.json").read_text())["generate"]
+    (tmp_path / "both.json").write_text(json.dumps(both))
+    r = _pipe("--config", tmp_path / "both.json", "--root", root, "--stages", "report")
+    assert r.returncode != 0 and "both 'generate' and 'data_from'" in r.stderr
+
+
+def test_data_from_sources_are_checked(tmp_path):
+    pytest.importorskip("torch")
+    pytest.importorskip("onnx")
+    root = tmp_path / "runs"
+    cfg = _pooled_cfg(tmp_path, ["a", "b"])
+
+    def train_log():
+        r = _pipe("--config", cfg, "--root", root, "--stages", "train", env=_bare_env())
+        assert r.returncode == 1
+        return (root / "pooled" / "pipeline.log").read_text().split("stages ['train']")[-1]
+
+    def put(run, **over):
+        (root / run / "data").mkdir(parents=True, exist_ok=True)
+        m = {"status": "complete", "games": 10, "games_requested": 10, "position_shards": [], "game_shards": [],
+             "generation_config_hash": "h1", "seed": 1, **over}
+        (root / run / "data" / "manifest.json").write_text(json.dumps(m))
+
+    put("a")
+    tail = train_log()
+    assert "Pikafish not found" not in tail and "train needs the generated data" in tail and "/b/data" in tail
+    put("b", status="interrupted", games=4)
+    assert "is not complete" in train_log()
+    put("b", generation_config_hash="h2", seed=2)
+    assert "different generation settings" in train_log()
+    put("b")
+    assert "same seed" in train_log()
 
 
 def test_split_machine_prerequisites_without_pikafish(tmp_path):
@@ -168,3 +222,34 @@ def test_stages_on_three_machines(tmp_path):
     assert rep["eval"][0]["games"] == 2
     assert set(rep["machines"]) == {"generate", "train", "eval"}
     assert rep["machines"]["train"]["checked_for"] == ["train"] and "pikafish" not in rep["machines"]["train"]
+
+
+@pytest.mark.skipif(not os.environ.get("PIKAFISH_PATH"), reason="PIKAFISH_PATH not set")
+def test_train_on_data_from_two_runs(tmp_path):
+    """Two generate-only runs (different seeds) pooled by a data_from config: train + report."""
+    pytest.importorskip("torch")
+    pytest.importorskip("onnx")
+    root = tmp_path / "runs"
+    for name, seed in (("g1", 1), ("g2", 2)):
+        cfg = json.loads((ROOT / "configs" / "pipeline_smoke.json").read_text())
+        cfg["name"] = name
+        cfg["generate"].update(games=6, seed=seed)
+        (tmp_path / f"{name}.json").write_text(json.dumps(cfg))
+        r = _pipe("--config", tmp_path / f"{name}.json", "--root", root, "--stages", "generate", "--workers", 2)
+        assert r.returncode == 0, (root / name / "pipeline.log").read_text()[-3000:]
+    p = _pooled_cfg(tmp_path, ["g1", "g2"])
+    cfg = json.loads(p.read_text())
+    cfg["train"]["steps"] = 20
+    p.write_text(json.dumps(cfg))
+    r = _pipe("--config", p, "--root", root, "--stages", "generate,train,report", env=_bare_env())
+    log = (root / "pooled" / "pipeline.log").read_text()
+    assert r.returncode == 0, log[-3000:]
+    assert "generate: data comes from runs ['g1', 'g2'], skipped" in log
+    assert not (root / "pooled" / "data").exists()
+    run = json.loads((root / "pooled" / "train" / "run.json").read_text())
+    assert len(json.dumps(run).split("generation_config_hash")) >= 3  # both datasets identified
+    rep = json.loads((root / "pooled" / "report.json").read_text())
+    assert rep["data"]["games"] == 12 and [s["seed"] for s in rep["data"]["sources"]] == [1, 2]
+    assert rep["train"]["last"]["step"] == 20
+    md = (root / "pooled" / "report.md").read_text()
+    assert "12 games" in md and "g1: 6 games" in md and "g2: 6 games" in md
