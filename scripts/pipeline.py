@@ -189,6 +189,7 @@ def teacher_speed(pikafish: str, label_go: str, multipv: int) -> float:
         e.close()
 
 
+EVAL_CONCURRENCY = 4  # games at once during eval (--eval-concurrency)
 WORK_STAGES = ["generate", "train", "eval"]  # the stages with machine requirements
 
 
@@ -283,6 +284,7 @@ def preflight(cfg: dict, args, stages: List[str], run_dir: Path, log: Log) -> di
         if err:
             raise PipelineError(f"xq-uci cannot run the ONNX test model: {err}")
         info["eval_backend"] = backend
+        info["eval_concurrency"] = max(1, args.eval_concurrency)
     if "generate" in check:  # estimates
         g = cfg["generate"]
         workers = args.workers or max(1, (os.cpu_count() or 2) - 1)
@@ -393,7 +395,8 @@ def stage_eval(cfg: dict, info: dict, model: Path, run_dir: Path, log: Log, forc
         cmd = [PY, str(ROOT / "scripts" / "match_uci.py"), "--engine-a", str(info["xq_uci"]),
                "--engine-b", str(info["pikafish"]), "--a-go", f"nodes {e['visits']}", "--b-go", opp,
                "--pairs", str(e["pairs"]), "--opening-plies", str(e["opening_plies"]),
-               "--max-plies", str(e["max_plies"]), "--seed", str(e["seed"]), "--out", str(rep), "--quiet"]
+               "--max-plies", str(e["max_plies"]), "--seed", str(e["seed"]), "--out", str(rep), "--quiet",
+               "--concurrency", str(info.get("eval_concurrency", 1))]
         for k, v in {"Evaluator": "onnx", "WeightsFile": str(model), "Backend": info["eval_backend"],
                      "MiniBatch": e["minibatch"], "OrtLibrary": info["ort_lib"],
                      "TrtCacheDir": str(run_dir / "trt_cache")}.items():
@@ -478,6 +481,9 @@ def main() -> int:
     ap.add_argument("--device", default="auto", help="training device: auto | cuda | cpu")
     ap.add_argument("--backend", default="", help="override eval.backend: cpu | cuda | tensorrt | tensorrt-fp32")
     ap.add_argument("--workers", type=int, default=0, help="generation workers (default: CPU count - 1)")
+    ap.add_argument("--eval-concurrency", type=int, default=EVAL_CONCURRENCY,
+                    help=f"games played at once during eval, one xq-uci + Pikafish pair each (default {EVAL_CONCURRENCY}; "
+                         "1 = one game at a time). An execution detail: results do not depend on it")
     ap.add_argument("--stages", default=",".join(STAGES), help="comma list, e.g. eval,report")
     ap.add_argument("--force-eval", action="store_true", help="replay matches even if their reports exist")
     args = ap.parse_args()

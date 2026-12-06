@@ -121,3 +121,29 @@ def test_hanging_engine_times_out_loses_and_restarts(hanging_engine):
     finally:
         good.close()
         hang.close()
+
+
+@needs_xq_uci
+def test_match_concurrency_keeps_schedule_and_report(tmp_path):
+    """--concurrency N: same openings/colours in the same order, every game reported once."""
+    import json
+    import subprocess
+
+    def match(c):
+        out = tmp_path / f"c{c}.json"
+        r = subprocess.run([sys.executable, str(ROOT / "scripts" / "match_uci.py"), "--engine-a", str(XQ_UCI),
+                            "--engine-b", str(XQ_UCI), "--b-option", "Evaluator=uniform", "--a-go", "nodes 30",
+                            "--b-go", "nodes 30", "--pairs", "3", "--opening-plies", "3", "--max-plies", "40",
+                            "--seed", "5", "--concurrency", str(c), "--out", str(out), "--quiet"],
+                           capture_output=True, text=True, timeout=600)
+        assert r.returncode == 0, r.stderr
+        return json.loads(out.read_text())
+
+    one, three = match(1), match(3)
+    assert three["concurrency"] == 3 and one["concurrency"] == 1
+    sched = lambda d: [(g["pair"], g["a_is_red"], g["opening"]) for g in d["games"]]
+    assert sched(one) == sched(three) and len(sched(one)) == 6
+    assert [g["pair"] for g in one["games"]] == [0, 0, 1, 1, 2, 2]
+    assert sum(three["a_wdl"].values()) == three["games_played"] == 6
+    # node-limited searches are deterministic: the games themselves match
+    assert [g["moves"] for g in one["games"]] == [g["moves"] for g in three["games"]]
