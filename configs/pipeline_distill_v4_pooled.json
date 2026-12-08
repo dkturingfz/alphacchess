@@ -1,0 +1,45 @@
+{
+  "name": "distill_v4_pooled_20x256",
+  "description": "Fourth round, pooled data, bigger net: 20x256 trained on the v1, v2, s3 and s4 Pikafish distillation datasets (seeds 1-4, 600k games, ~102M positions), ~3 passes over the data, then matches vs Pikafish at the same six settings as round 3. All source runs must be complete under the same --root. Machine-specific paths come from the command line or environment, never from this file.",
+  "data_from": [
+    "distill_v1_10x128",
+    "distill_v2_15x192",
+    "distill_data_s3",
+    "distill_data_s4"
+  ],
+  "train": {
+    "net": "20x256",
+    "steps": 300000,
+    "batch_size": 1024,
+    "lr": 0.001,
+    "lr_final_frac": 0.1,
+    "warmup_steps": 1000,
+    "weight_decay": 0.0001,
+    "value_weight": 1.0,
+    "val_permille": 20,
+    "val_batches": 50,
+    "eval_every": 2000,
+    "log_every": 200,
+    "ckpt_every": 10000,
+    "shuffle_buffer": 200000,
+    "loader_workers": 8,
+    "seed": 0
+  },
+  "eval": {
+    "visits": 800,
+    "minibatch": 64,
+    "backend": "cuda",
+    "pairs": 50,
+    "opening_plies": 2,
+    "max_plies": 300,
+    "seed": 7,
+    "opponents": [
+      "depth 1",
+      "depth 3",
+      "depth 5",
+      "depth 7",
+      "nodes 5000",
+      "nodes 20000"
+    ]
+  }
+}
