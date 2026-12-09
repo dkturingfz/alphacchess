@@ -1,7 +1,14 @@
-"""Supervised (distillation) training of ``XqNet`` on ``pikafish_distill_v1`` data.
+"""Training of ``XqNet`` on distillation (``pikafish_distill_v1``) and/or self-play
+(``selfplay_v1``) data.
 
-* data: one or more dataset directories; DataLoader workers split the shards; a game-level
-  train/validation split (``val_permille``) keeps positions of one game on one side.
+* data: one or more dataset directories (the kind is read from each manifest); DataLoader
+  workers split the shards; a game-level train/validation split (``val_permille``) keeps
+  positions of one game on one side.
+* mixing: with both kinds, every batch holds ``round(distill_fraction * batch_size)``
+  distillation positions and self-play positions for the rest. ``replay_window`` keeps only
+  the newest self-play directories (given oldest first) up to that many positions.
+* ``init_from``: start from a checkpoint's weights (not its optimiser state), e.g. the
+  distilled network for self-play training (docs/selfplay_training.md).
 * optimiser: AdamW, linear warm-up then cosine decay to ``lr_final_frac * lr``.
 * precision: bf16 autocast on CUDA, fp32 elsewhere; losses are computed in fp32.
 * checkpoints (``ckpt-<step>.pt``, ``latest.pt``) carry version metadata, net / training
@@ -18,13 +25,14 @@ import math
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional
+from typing import Dict, Iterator, List, Optional, Union
 
 import numpy as np
 import torch
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
 from alphacchess.distill_loader import DistillDataset, TargetConfig
+from alphacchess.selfplay_loader import SelfplayDataset, SelfplayTargetConfig, replay_window
 from alphacchess.versions import VERSION_METADATA
 from alphacchess.xqnet import NetConfig, XqNet, export_onnx, losses
 
@@ -49,18 +57,37 @@ class TrainConfig:
     loader_workers: int = 4
     seed: int = 0
     targets: TargetConfig = field(default_factory=TargetConfig)
+    # self-play training (defaults leave pure distillation runs and their run hashes unchanged)
+    selfplay_targets: SelfplayTargetConfig = field(default_factory=SelfplayTargetConfig)
+    distill_fraction: float = 0.2
+    replay_window: int = 0
+    init_from: str = ""
+
+
+# Fields added for self-play training: left out of the run hash while at their defaults,
+# so existing distillation runs keep their run hash (and checkpoint ids).
+_LATER_FIELDS = ("selfplay_targets", "distill_fraction", "replay_window", "init_from")
+
+Dataset = Union[DistillDataset, SelfplayDataset]
+
+
+def open_dataset(path: str | Path) -> Dataset:
+    m = json.loads((Path(path) / "manifest.json").read_text())
+    if "selfplay_schema_version" in m:
+        return SelfplayDataset(path)
+    return DistillDataset(path)
 
 
 class _Stream(IterableDataset):
     """Endless stream of batches over the shards assigned to this DataLoader worker."""
 
-    def __init__(self, dirs: List[str], cfg: TrainConfig, want_val: bool, epoch_seed: int, endless: bool = True):
+    def __init__(self, dirs: List[str], cfg: TrainConfig, want_val: bool, epoch_seed: int, endless: bool = True,
+                 kind: Optional[str] = None):
+        """``kind`` ("distill" / "selfplay"): only that kind's datasets, unmixed."""
         self.dirs, self.cfg, self.want_val, self.epoch_seed, self.endless = dirs, cfg, want_val, epoch_seed, endless
+        self.kind = kind
 
-    def __iter__(self) -> Iterator[Dict[str, np.ndarray]]:
-        info = get_worker_info()
-        wid, nw = (info.id, info.num_workers) if info else (0, 1)
-        datasets = [DistillDataset(d) for d in self.dirs]
+    def _kind_stream(self, datasets: List[Dataset], batch_size: int, wid: int, nw: int, endless: bool):
         work = [(ds, s) for ds in datasets for s in ds.shards]
         mine = work[wid::nw] or work  # more workers than shards: share
         epoch = 0
@@ -70,16 +97,48 @@ class _Stream(IterableDataset):
                 if not shards:
                     continue
                 yield from ds.batches(
-                    self.cfg.batch_size,
-                    self.cfg.targets,
+                    batch_size,
+                    self.cfg.selfplay_targets if ds.kind == "selfplay" else self.cfg.targets,
                     shuffle_buffer=self.cfg.shuffle_buffer,
                     seed=self.epoch_seed * 1_000_003 + epoch * 7919 + wid,
                     shards=shards,
                     game_filter=ds.split_filter(self.cfg.val_permille, self.want_val),
                 )
             epoch += 1
-            if not self.endless:
+            if not endless:
                 return
+
+    def __iter__(self) -> Iterator[Dict[str, np.ndarray]]:
+        info = get_worker_info()
+        wid, nw = (info.id, info.num_workers) if info else (0, 1)
+        datasets = [open_dataset(d) for d in self.dirs]
+        if self.kind is not None:
+            datasets = [ds for ds in datasets if ds.kind == self.kind]
+        kinds = {k: [ds for ds in datasets if ds.kind == k] for k in ("distill", "selfplay")}
+        n_distill = mixed_distill_count(self.cfg, bool(kinds["distill"]), bool(kinds["selfplay"]))
+        if n_distill is None:
+            yield from self._kind_stream(datasets, self.cfg.batch_size, wid, nw, self.endless)
+            return
+        # each batch: n_distill distillation positions + the rest self-play; a validation
+        # pass ends when either kind runs out
+        d = self._kind_stream(kinds["distill"], n_distill, wid, nw, self.endless)
+        s = self._kind_stream(kinds["selfplay"], self.cfg.batch_size - n_distill, wid, nw, self.endless)
+        for bd, bs in zip(d, s):
+            if set(bd) != set(bs):
+                raise ValueError(f"distill / self-play batches differ in arrays: {sorted(bd)} vs {sorted(bs)}")
+            yield {k: np.concatenate([bd[k], bs[k]]) for k in bd}
+
+
+def mixed_distill_count(cfg: TrainConfig, has_distill: bool, has_selfplay: bool) -> Optional[int]:
+    """Distillation positions per batch when both kinds are mixed (None: no mixing)."""
+    if not (has_distill and has_selfplay):
+        return None
+    if not 0.0 < cfg.distill_fraction < 1.0:
+        raise ValueError(f"distill_fraction must be in (0, 1) to mix both kinds, got {cfg.distill_fraction}")
+    n = round(cfg.distill_fraction * cfg.batch_size)
+    if not 0 < n < cfg.batch_size:
+        raise ValueError(f"distill_fraction {cfg.distill_fraction} leaves no room for one kind in batch {cfg.batch_size}")
+    return n
 
 
 def _to_torch(b: Dict[str, np.ndarray], device: torch.device) -> Dict[str, torch.Tensor]:
@@ -98,20 +157,38 @@ def lr_at(step: int, cfg: TrainConfig) -> float:
 def dataset_identity(dirs: List[str]) -> List[dict]:
     out = []
     for d in dirs:
-        m = DistillDataset(d).manifest
-        out.append(
-            {
-                "path": str(d),
-                "distill_schema_version": m["distill_schema_version"],
-                "generation_config_hash": m["generation_config_hash"],
-                "seed": m["seed"],
-                "teacher": m["teacher"],
-                "games": m.get("games"),
-                "positions": m.get("positions"),
-                "metadata": m["metadata"],
-            }
-        )
+        ds = open_dataset(d)
+        m = ds.manifest
+        ident = {"path": str(d)}
+        if ds.kind == "distill":
+            ident.update(distill_schema_version=m["distill_schema_version"])
+        else:
+            ident.update(kind="selfplay", selfplay_schema_version=m["selfplay_schema_version"])
+        ident.update(generation_config_hash=m["generation_config_hash"], seed=m["seed"])
+        if ds.kind == "distill":
+            ident["teacher"] = m["teacher"]
+        else:
+            ident["network"] = m["network"]
+        ident.update(games=m.get("games"), positions=m.get("positions"), metadata=m["metadata"])
+        out.append(ident)
     return out
+
+
+def _hashed_train_config(cfg: TrainConfig) -> dict:
+    d = asdict(cfg)
+    default = asdict(TrainConfig())
+    for k in _LATER_FIELDS:
+        if d[k] == default[k]:
+            del d[k]
+    return d
+
+
+def split_dirs(dirs: List[str], cfg: TrainConfig) -> List[str]:
+    """Training directories after the replay window (self-play ones are taken oldest first)."""
+    kinds = [(d, open_dataset(d).kind) for d in dirs]
+    sp = [d for d, k in kinds if k == "selfplay"]
+    window = set(replay_window(sp, cfg.replay_window))
+    return [d for d, k in kinds if k == "distill" or d in window]
 
 
 def pick_device(name: str) -> torch.device:
@@ -156,14 +233,24 @@ def train(
         [{"params": decay, "weight_decay": cfg.weight_decay}, {"params": no_decay, "weight_decay": 0.0}], lr=cfg.lr
     )
     step = 0
+    data_dirs = split_dirs(data_dirs, cfg)
     ident = dataset_identity(data_dirs)
     run_meta = {
         "metadata": dict(VERSION_METADATA),
         "train_schema_version": TRAIN_SCHEMA_VERSION,
         "net_config": asdict(net),
-        "train_config": asdict(cfg),
+        "train_config": _hashed_train_config(cfg),
         "datasets": ident,
     }
+    init_ck = None
+    if cfg.init_from:
+        init_ck = torch.load(cfg.init_from, map_location=device, weights_only=False)
+        if init_ck["net_config"] != asdict(net):
+            raise SystemExit(f"init_from: checkpoint net {init_ck['net_config']} differs from {asdict(net)}")
+        for k in ("action_encoding_version", "observation_encoding_version"):
+            if init_ck["metadata"][k] != VERSION_METADATA[k]:
+                raise SystemExit(f"init_from: checkpoint {k}={init_ck['metadata'][k]}")
+        run_meta["init_from"] = {"checkpoint_id": init_ck["checkpoint_id"], "step": init_ck["step"]}
     run_hash = hashlib.sha256(json.dumps(run_meta, sort_keys=True, default=str).encode()).hexdigest()[:12]
     if resume and (out / "latest.pt").exists():
         ck = torch.load(out / "latest.pt", map_location=device, weights_only=False)
@@ -175,6 +262,10 @@ def train(
         log(f"resumed at step {step}")
     elif any(out.glob("ckpt-*.pt")):
         raise SystemExit(f"{out} already has checkpoints (use --resume)")
+    elif init_ck is not None:
+        model.load_state_dict(init_ck["model"])
+        log(f"initialised from {init_ck['checkpoint_id']}")
+    del init_ck
     params = sum(p.numel() for p in model.parameters())
     log(f"net {net.tag()} ({params / 1e6:.2f}M params) on {device}, run {run_hash}")
     (out / "run.json").write_text(json.dumps({**run_meta, "run_hash": run_hash, "params": params}, indent=2, default=str))
@@ -194,12 +285,32 @@ def train(
         torch.save(ck, out / f"ckpt-{s}.pt")
         torch.save(ck, out / "latest.pt")
 
-    val_stream = _Stream(data_dirs, cfg, want_val=True, epoch_seed=cfg.seed, endless=False)
-    val = []
-    for b in val_stream:
-        val.append(_to_torch(b, device))
-        if len(val) >= cfg.val_batches:
-            break
+    def val_batches(kind: Optional[str]) -> List[Dict[str, torch.Tensor]]:
+        out: List[Dict[str, torch.Tensor]] = []
+        for b in _Stream(data_dirs, cfg, want_val=True, epoch_seed=cfg.seed, endless=False, kind=kind):
+            out.append(_to_torch(b, device))
+            if len(out) >= cfg.val_batches:
+                break
+        return out
+
+    kinds_present = sorted({d.get("kind", "distill") for d in ident})
+    # mixed runs validate each kind on its own (val_<kind>_*); val_* is the self-play one
+    # (the distillation one when the self-play split is empty)
+    val_sets = {k: val_batches(k) for k in kinds_present} if len(kinds_present) > 1 else {"": val_batches(None)}
+    val_sets = {k: v for k, v in val_sets.items() if v}
+    main_val = "selfplay" if "selfplay" in val_sets else next(iter(val_sets), None)
+
+    def validate() -> Dict[str, float]:
+        res: Dict[str, float] = {}
+        for k, batches in val_sets.items():
+            m = evaluate(model, batches, amp)
+            if k:
+                res.update({f"val_{k}_{n[4:]}": v for n, v in m.items()})
+            if k == main_val:
+                res.update(m)
+        return res
+
+    val = bool(val_sets)
     if not val:
         log("warning: empty validation split")
     train_stream = _Stream(data_dirs, cfg, want_val=False, epoch_seed=cfg.seed + step)
@@ -212,6 +323,12 @@ def train(
         prefetch_factor=4 if cfg.loader_workers > 0 else None,
     )
     logf = open(out / "train_log.jsonl", "a")
+    if val and step == 0 and cfg.init_from:
+        # where the starting network stands on this data
+        rec0 = {"step": 0, **validate()}
+        logf.write(json.dumps(rec0) + "\n")
+        logf.flush()
+        log(json.dumps(rec0))
     model.train()
     t0, seen, acc = time.time(), 0, {}
     it = iter(loader)
@@ -238,7 +355,7 @@ def train(
             rec.update({k: round(v / cfg.log_every, 5) for k, v in acc.items()})
             acc, seen, t0 = {}, 0, time.time()
         if val and (step % cfg.eval_every == 0 or step == cfg.steps):
-            rec = {**(rec or {"step": step}), **evaluate(model, val, amp)}
+            rec = {**(rec or {"step": step}), **validate()}
         if rec:
             logf.write(json.dumps(rec) + "\n")
             logf.flush()
@@ -253,7 +370,9 @@ def train(
         {
             "checkpoint_id": ckpt_id(step),
             "train_schema_version": TRAIN_SCHEMA_VERSION,
-            "datasets": json.dumps([{k: d[k] for k in ("generation_config_hash", "seed", "teacher")} for d in ident]),
+            "datasets": json.dumps(
+                [{k: d[k] for k in ("generation_config_hash", "seed", "teacher", "network") if k in d} for d in ident]
+            ),
         },
     )
     log(f"exported {onnx_path}")

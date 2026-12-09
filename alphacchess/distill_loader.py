@@ -131,6 +131,8 @@ def _read_gz(path: Path) -> Iterator[dict]:
 
 
 class DistillDataset:
+    kind = "distill"
+
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.manifest = json.loads((self.path / "manifest.json").read_text())
@@ -204,48 +206,68 @@ class DistillDataset:
         rng = random.Random(seed)
         shards = list(shards if shards is not None else self.shards)
         rng.shuffle(shards)
+        recs = (
+            r
+            for r in self.records(shards)
+            if not drop_reason(r, cfg) and (game_filter is None or game_filter(r["game_id"]))
+        )
         enc = _encoder()
-        buf: List[dict] = []
 
-        def emit(recs: List[dict]) -> Dict[str, np.ndarray]:
-            b = len(recs)
-            planes = np.zeros((b, 15, 10, 9), np.float32)
-            pol = np.zeros((b, NUM_ACTIONS), np.float32)
-            wdl = np.zeros((b, 3), np.float32)
-            mask = np.zeros((b, NUM_ACTIONS), bool) if cfg.with_legal_mask else None
-            for i, rec in enumerate(recs):
-                obs, legal = enc(rec["fen"])
-                planes[i] = obs
-                for a, p in policy_target(rec, cfg.policy_tau).items():
-                    pol[i, a] = p
-                wdl[i] = value_target(rec, cfg.result_weight)
-                if mask is not None:
-                    mask[i, legal] = True
-            out = {"planes": planes, "policy": pol, "wdl": wdl}
-            if mask is not None:
-                out["legal_mask"] = mask
-            return out
+        def targets(rec: dict) -> Tuple[Dict[int, float], Tuple[float, float, float]]:
+            return policy_target(rec, cfg.policy_tau), value_target(rec, cfg.result_weight)
 
-        pending: List[dict] = []
-        for rec in self.records(shards):
-            if drop_reason(rec, cfg):
-                continue
-            if game_filter is not None and not game_filter(rec["game_id"]):
-                continue
-            if len(buf) < shuffle_buffer:
-                buf.append(rec)
-                continue
-            j = rng.randrange(len(buf))
-            pending.append(buf[j])
-            buf[j] = rec
-            if len(pending) == batch_size:
-                yield emit(pending)
-                pending = []
-        rng.shuffle(buf)
-        for rec in buf:
-            pending.append(rec)
-            if len(pending) == batch_size:
-                yield emit(pending)
-                pending = []
-        if pending:
-            yield emit(pending)
+        for group in batched(shuffled(recs, shuffle_buffer, rng), batch_size):
+            yield encode_batch(group, targets, enc, cfg.with_legal_mask)
+
+
+def shuffled(records: Iterator[dict], buffer: int, rng: random.Random) -> Iterator[dict]:
+    """Shuffle-buffer order: fill ``buffer`` records, then emit a random one per new record;
+    the rest is shuffled at the end."""
+    buf: List[dict] = []
+    for rec in records:
+        if len(buf) < buffer:
+            buf.append(rec)
+            continue
+        j = rng.randrange(len(buf))
+        yield buf[j]
+        buf[j] = rec
+    rng.shuffle(buf)
+    yield from buf
+
+
+def batched(records: Iterator[dict], size: int) -> Iterator[List[dict]]:
+    group: List[dict] = []
+    for rec in records:
+        group.append(rec)
+        if len(group) == size:
+            yield group
+            group = []
+    if group:
+        yield group
+
+
+def encode_batch(
+    recs: List[dict],
+    targets: Callable[[dict], Tuple[Dict[int, float], Tuple[float, float, float]]],
+    enc: Callable[[str], tuple],
+    with_legal_mask: bool,
+) -> Dict[str, np.ndarray]:
+    """Training arrays for ``recs``; ``targets(rec)`` gives (policy {action: p}, (w, d, l))."""
+    b = len(recs)
+    planes = np.zeros((b, 15, 10, 9), np.float32)
+    pol = np.zeros((b, NUM_ACTIONS), np.float32)
+    wdl = np.zeros((b, 3), np.float32)
+    mask = np.zeros((b, NUM_ACTIONS), bool) if with_legal_mask else None
+    for i, rec in enumerate(recs):
+        obs, legal = enc(rec["fen"])
+        planes[i] = obs
+        policy, value = targets(rec)
+        for a, p in policy.items():
+            pol[i, a] = p
+        wdl[i] = value
+        if mask is not None:
+            mask[i, legal] = True
+    out = {"planes": planes, "policy": pol, "wdl": wdl}
+    if mask is not None:
+        out["legal_mask"] = mask
+    return out

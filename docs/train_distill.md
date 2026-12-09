@@ -1,5 +1,7 @@
 # 训练端：在皮卡鱼蒸馏数据上训练网络（`distill_train_v1`）
 
+同一套训练代码也能读取自我对弈数据，并和蒸馏数据混合训练，见 docs/selfplay_training.md。
+
 ## 一条龙
 
 一键脚本见 docs/pipeline.md（`python scripts/pipeline.py --config configs/pipeline_smoke.json --pikafish <路径>`）。以下是分步手动执行的做法。
