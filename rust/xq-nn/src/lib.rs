@@ -24,15 +24,63 @@ pub struct EvalOutput {
     pub value: f32,
 }
 
+/// A batch of evaluations in two flat buffers (one copy out of the network instead of one
+/// allocation per position): row `i` has logits `policy[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS]`
+/// and value `value[i]`.
+#[derive(Clone, Debug, Default)]
+pub struct FlatEval {
+    pub policy: Vec<f32>,
+    pub value: Vec<f32>,
+}
+
+impl FlatEval {
+    pub fn len(&self) -> usize {
+        self.value.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.value.is_empty()
+    }
+    pub fn from_outputs(outs: Vec<EvalOutput>) -> FlatEval {
+        let mut f = FlatEval {
+            policy: Vec::with_capacity(outs.len() * NUM_ACTIONS),
+            value: Vec::with_capacity(outs.len()),
+        };
+        for o in outs {
+            assert_eq!(o.policy_logits.len(), NUM_ACTIONS);
+            f.policy.extend_from_slice(&o.policy_logits);
+            f.value.push(o.value);
+        }
+        f
+    }
+    pub fn into_outputs(self) -> Vec<EvalOutput> {
+        self.policy
+            .chunks_exact(NUM_ACTIONS)
+            .zip(self.value)
+            .map(|(p, value)| EvalOutput {
+                policy_logits: p.to_vec(),
+                value,
+            })
+            .collect()
+    }
+}
+
 pub trait Evaluator {
     /// Evaluate a batch of positions (same order in the output).
     fn evaluate(&mut self, batch: &[&Position]) -> Vec<EvalOutput>;
+    /// Same as [`Evaluator::evaluate`], in flat buffers.
+    fn evaluate_flat(&mut self, batch: &[&Position]) -> FlatEval {
+        FlatEval::from_outputs(self.evaluate(batch))
+    }
     /// Preferred batch size (the search may send fewer).
     fn preferred_batch_size(&self) -> usize {
         1
     }
     /// Short identifier recorded in search metadata.
     fn name(&self) -> String;
+    /// Cumulative timing breakdown (for profiling), if the evaluator keeps one.
+    fn profile(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Uniform policy, zero value.

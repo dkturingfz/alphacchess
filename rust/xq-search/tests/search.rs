@@ -194,13 +194,21 @@ fn tree_reuse_rejudges_cached_repetition_verdicts() {
     assert!(r.stats.terminal_visits.get("perpetual_check").copied().unwrap_or(0) > 0);
     // after these 6 plies the root position repeats the 2-ply one (cycle start inside
     // the original tree): judged in the tree, cached as terminal
-    for &a in &["a7a9", "d9d8", "a9a8", "d8d9", "a8a9", "d9d8"].map(act) {
+    let plies = ["a7a9", "d9d8", "a9a8", "d8d9", "a8a9", "d9d8"].map(act);
+    for &a in &plies[..5] {
         s.advance(a);
     }
-    assert!(s.root_visits() > 0, "the cycle node was searched and kept");
+    // one ply before: the cached verdict sits on a root child. Its terminal visits leave
+    // the tree, so every expanded node still has 1 + (children's visits) visits.
+    let r5 = s.snapshot();
+    let child_visits: u32 = r5.children.iter().map(|c| c.visits).sum();
+    assert_eq!(s.root_visits(), 1 + child_visits);
+    s.advance(plies[5]);
     assert!(s.root_position().outcome().is_none(), "a root-crossing 2-fold is not terminal");
-    let more = s.root_visits() + 50;
-    let r = s.run(&mut ev, more);
+    assert_eq!(s.root_visits(), 0, "the dropped verdict's visits are gone");
+    // a small budget (less than the visits the verdict had) still searches and finds a move
+    let r = s.run(&mut ev, 20);
+    assert_eq!(r.stats.playouts, 20);
     assert!(s.root_children() > 0, "stale verdict dropped: the node is expanded now");
     assert!(r.best_action.is_some());
 }
@@ -219,4 +227,46 @@ fn root_noise_keeps_a_distribution() {
     let sum: f32 = r.children.iter().map(|c| c.prior).sum();
     assert!((sum - 1.0).abs() < 1e-4);
     assert!(r.children[3].prior >= 0.25);
+}
+
+/// `apply_flat` (one flat buffer per batch, as xq-selfplay uses) searches exactly like `apply`.
+#[test]
+fn apply_flat_matches_apply() {
+    let p = pos(
+        "rnbakabnr/9/1c5c1/p1p1p1p1p/9/9/P1P1P1P1P/1C5C1/9/RNBAKABNR w",
+        "h2e2 h9g7",
+    );
+    let params = SearchParams {
+        minibatch_size: 0,
+        ..SearchParams::default()
+    };
+    let run = |flat: bool| {
+        let mut ev = RandomMlp::new(11, 16, 8);
+        let mut s = Search::new(&p, params.clone());
+        while s.root_visits() < 300 {
+            let leaves = s.gather(6, 300);
+            if leaves.is_empty() {
+                break;
+            }
+            let refs: Vec<&Position> = leaves.iter().map(|l| &l.pos).collect();
+            if flat {
+                let out = ev.evaluate_flat(&refs);
+                assert_eq!(out.policy.len(), leaves.len() * NUM_ACTIONS);
+                s.apply_flat(&leaves, &out.policy, &out.value);
+            } else {
+                let out = ev.evaluate(&refs);
+                s.apply(&leaves, &out);
+            }
+        }
+        s.snapshot()
+    };
+    let (a, b) = (run(false), run(true));
+    assert_eq!(a.stats.playouts, 300);
+    assert_eq!(a.best_action, b.best_action);
+    assert_eq!(a.root_q, b.root_q);
+    assert_eq!(a.pv, b.pv);
+    let key = |r: &xq_search::SearchResult| -> Vec<(u16, u32, f32)> {
+        r.children.iter().map(|c| (c.action, c.visits, c.q)).collect()
+    };
+    assert_eq!(key(&a), key(&b));
 }

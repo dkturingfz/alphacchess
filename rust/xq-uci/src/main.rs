@@ -170,12 +170,14 @@ fn make_onnx(o: &Options) -> Result<Box<dyn Evaluator + Send>, String> {
         return Err("Evaluator onnx needs WeightsFile".into());
     }
     let backend = Backend::parse(&o.backend, o.gpu, std::path::Path::new(&o.trt_cache))?;
+    let fixed_shape = backend.is_gpu();
     let ev = OnnxEvaluator::new(OnnxConfig {
         model: o.weights.clone().into(),
         backend,
         batch_size: o.minibatch,
         threads: 0,
         dylib_path: (!o.ort_library.is_empty()).then(|| o.ort_library.clone().into()),
+        fixed_shape,
     })?;
     for (k, v) in &ev.metadata {
         out(&format!("info string model {k} = {v}"));

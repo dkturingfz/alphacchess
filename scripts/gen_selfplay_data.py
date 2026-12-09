@@ -2,7 +2,10 @@
 """Generate self-play data with the Rust generator xq-selfplay (docs/selfplay_data.md).
 
     python scripts/gen_selfplay_data.py --out data/selfplay/run1 --games 1000 \\
-        --weights runs/distill_v4_pooled_20x256/train/xq_20x256_<id>_s300000.onnx --backend cuda
+        --weights runs/distill_v4_pooled_20x256/train/xq_20x256_<id>_s300000.onnx --backend tensorrt
+
+(--backend tensorrt runs FP16 and is ~3.5x faster than cuda FP32; it needs the TensorRT 10
+libraries on LD_LIBRARY_PATH. The first run per network / batch size builds an engine.)
 
 One xq-selfplay process plays --parallel games at once with batched network evaluation and
 streams finished games; this script writes gzip JSONL shards:
@@ -72,10 +75,15 @@ def main() -> int:
     ap.add_argument("--evaluator", choices=["onnx", "random_mlp", "uniform"], default="onnx")
     ap.add_argument("--weights", default="", help="ONNX network (--evaluator onnx)")
     ap.add_argument("--hidden", type=int, default=32, help="random_mlp hidden size (tests)")
-    ap.add_argument("--backend", default="cuda", help="cpu | cuda | tensorrt | tensorrt-fp32")
+    ap.add_argument("--backend", default="cuda",
+                    help="cpu | cuda | tensorrt | tensorrt-fp32 (tensorrt = FP16, fastest; needs TensorRT 10 libraries)")
+    ap.add_argument("--trt-cache", default="", help="TensorRT engine cache directory (engine default: trt_cache)")
     ap.add_argument("--ort-lib", default=os.environ.get("ORT_DYLIB_PATH", ""))
     ap.add_argument("--parallel", type=int, default=128, help="games played at once")
-    ap.add_argument("--nn-batch", type=int, default=1024, help="largest network batch")
+    ap.add_argument("--pipeline", type=int, default=2,
+                    help="game groups: the network evaluates one group while the search works on the others")
+    ap.add_argument("--nn-batch", type=int, default=0,
+                    help="network batch (0 = engine default: one group's batch, parallel / pipeline * game_minibatch)")
     ap.add_argument("--shard-size", type=int, default=100_000, help="positions per shard")
     ap.add_argument("--progress-every", type=float, default=30.0, help="seconds between progress lines")
     ap.add_argument("--resume", action="store_true")
@@ -147,10 +155,14 @@ def main() -> int:
             ids_file.write("\n".join(map(str, todo)) + "\n")
             ids_file.close()
             cmd = [args.engine, "--evaluator", args.evaluator, "--seed", str(args.seed),
-                   "--ids-file", ids_file.name, "--parallel", str(args.parallel), "--nn-batch", str(args.nn_batch),
+                   "--ids-file", ids_file.name, "--parallel", str(args.parallel), "--pipeline", str(args.pipeline),
                    "--progress-every", str(args.progress_every), *cfg.engine_args()]
+            if args.nn_batch > 0:
+                cmd += ["--nn-batch", str(args.nn_batch)]
             if args.evaluator == "onnx":
                 cmd += ["--weights", args.weights, "--backend", args.backend]
+                if args.trt_cache:
+                    cmd += ["--trt-cache", args.trt_cache]
                 if args.ort_lib:
                     cmd += ["--ort-lib", args.ort_lib]
             elif args.evaluator == "random_mlp":

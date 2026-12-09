@@ -424,6 +424,25 @@ impl Search {
         }
     }
 
+    /// [`Search::apply`] with evaluations in flat buffers: leaf `i` has logits
+    /// `policy[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS]` and value `values[i]`.
+    pub fn apply_flat(&mut self, leaves: &[PendingLeaf], policy: &[f32], values: &[f32]) {
+        assert!(
+            values.len() == leaves.len() && policy.len() == leaves.len() * NUM_ACTIONS,
+            "evaluator returned a wrong batch size"
+        );
+        self.stats.nn_evals += leaves.len() as u64;
+        self.stats.batches += 1;
+        for ((leaf, logits), value) in leaves
+            .iter()
+            .zip(policy.chunks_exact(NUM_ACTIONS))
+            .zip(values)
+        {
+            let v = self.expand(leaf.node, &leaf.pos, logits, value.clamp(-1.0, 1.0));
+            self.backup(leaf.node, v);
+        }
+    }
+
     /// Completed playouts at the root.
     pub fn root_visits(&self) -> u32 {
         self.nodes[0].n
@@ -465,6 +484,8 @@ impl Search {
             .children(0)
             .find(|&ci| self.nodes[ci].action == action);
         let mut kept = Vec::new();
+        // kept nodes whose cached terminal verdict is dropped (see below)
+        let mut rejudge: Vec<u32> = Vec::new();
         if let Some(c) = child {
             let mut root = self.nodes[c].clone();
             root.parent = NO_PARENT;
@@ -485,8 +506,32 @@ impl Search {
                         }
                         kept[new as usize].first_child = first;
                     }
-                    NodeState::Terminal(..) => kept[new as usize].state = NodeState::Unexpanded,
+                    // A repetition verdict depends on the path from the root, which is about
+                    // to change (a cycle may now cross the root): judge the node again.
+                    NodeState::Terminal(..) => {
+                        kept[new as usize].state = NodeState::Unexpanded;
+                        rejudge.push(new);
+                    }
                     NodeState::Unexpanded => {}
+                }
+            }
+            // The visits that went to a dropped verdict leave the tree with it: otherwise an
+            // unexpanded node could carry visits (as the new root: a search budget already
+            // spent with no children to choose from) and its ancestors would count values
+            // that no longer hold.
+            for &k in &rejudge {
+                let (n, w) = (kept[k as usize].n, kept[k as usize].w);
+                kept[k as usize].n = 0;
+                kept[k as usize].w = 0.0;
+                // the parent saw -w, the grandparent +w, ...
+                let mut sw = -w;
+                let mut p = kept[k as usize].parent;
+                while p != NO_PARENT {
+                    let nd = &mut kept[p as usize];
+                    nd.n -= n;
+                    nd.w -= sw;
+                    sw = -sw;
+                    p = nd.parent;
                 }
             }
         } else {

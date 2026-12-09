@@ -138,3 +138,40 @@ def test_train_resume_and_export(tmp_path):
     sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     op, ow = sess.run(["policy_logits", "wdl"], {"planes": x})
     assert np.abs(op - tp.numpy()).max() < 1e-4 and np.abs(ow - tw.numpy()).max() < 1e-4
+
+
+def test_fp16_export_is_a_drop_in_replacement(tmp_path):
+    """--fp16 export: float32 inputs/outputs, precision metadata, close to the float32 net."""
+    onnx = pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+    from alphacchess.xqnet import export_onnx
+
+    torch.manual_seed(0)
+    model = XqNet(NetConfig(blocks=2, filters=32))
+    paths = {}
+    for prec in ("fp32", "fp16"):
+        paths[prec] = str(tmp_path / f"{prec}.onnx")
+        export_onnx(model, paths[prec], {"checkpoint_id": "t"}, fp16=prec == "fp16")
+        m = onnx.load(paths[prec])
+        assert {p.key: p.value for p in m.metadata_props}["precision"] == prec
+        for v in [*m.graph.input, *m.graph.output]:
+            assert v.type.tensor_type.elem_type == onnx.TensorProto.FLOAT, v.name
+    rng = random.Random(0)
+    xs, legal = [], []
+    while len(xs) < 32:
+        st = XiangqiState.from_fen(INITIAL_FEN)
+        for _ in range(rng.randint(0, 80)):
+            if st.is_terminal():
+                break
+            st.apply_action(rng.choice(st.legal_actions()))
+        if not st.is_terminal():
+            xs.append(st.observation_tensor())
+            legal.append(st.legal_actions())
+    x = np.array(xs, dtype=np.float32)
+    out = {k: ort.InferenceSession(p, providers=["CPUExecutionProvider"]).run(None, {"planes": x}) for k, p in paths.items()}
+    for i, L in enumerate(legal):
+        a, b = (torch.softmax(torch.from_numpy(out[k][0][i, L]).double(), 0) for k in ("fp32", "fp16"))
+        assert float((a * (a / b).log()).sum()) < 1e-3
+    assert np.abs(out["fp16"][1] - out["fp32"][1]).max() < 0.05
+    # the float32 model is unchanged by an fp16 export
+    assert next(model.parameters()).dtype == torch.float32

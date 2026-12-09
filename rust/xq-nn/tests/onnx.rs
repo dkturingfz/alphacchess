@@ -30,6 +30,7 @@ fn cfg(model: PathBuf, batch: usize) -> OnnxConfig {
         batch_size: batch,
         threads: 1,
         dylib_path: None,
+        fixed_shape: false,
     }
 }
 
@@ -49,9 +50,17 @@ fn onnx_outputs_match_python_onnxruntime() {
         .map(|f| Position::from_fen(f, RulesVersion::V2).unwrap())
         .collect();
     let refs: Vec<&Position> = positions.iter().collect();
-    for (model, want) in exp["models"].as_object().unwrap() {
+    // fixed_shape pads the last chunk (2 of 5 rows): the padding must not change the results
+    for (fixed_shape, (model, want)) in [false, true]
+        .into_iter()
+        .flat_map(|f| exp["models"].as_object().unwrap().iter().map(move |m| (f, m)))
+    {
         // batch 5 < 12 positions: exercises chunking
-        let mut ev = OnnxEvaluator::new(cfg(dir.join(model), 5)).unwrap();
+        let mut ev = OnnxEvaluator::new(OnnxConfig {
+            fixed_shape,
+            ..cfg(dir.join(model), 5)
+        })
+        .unwrap();
         assert!(ev.name().contains("test_"), "{}", ev.name());
         let got = ev.evaluate(&refs);
         assert_eq!(got.len(), fens.len());

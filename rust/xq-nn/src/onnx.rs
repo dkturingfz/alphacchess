@@ -21,7 +21,7 @@ use ort::session::builder::GraphOptimizationLevel;
 use ort::session::Session;
 use ort::value::Tensor;
 
-use crate::{EvalOutput, Evaluator};
+use crate::{EvalOutput, Evaluator, FlatEval};
 use xq_core::{Position, ACTION_ENCODING_V1, NUM_ACTIONS, OBSERVATION_ENCODING_V1, OBS_V1_LEN};
 
 pub const INPUT_NAME: &str = "planes";
@@ -64,6 +64,9 @@ impl Backend {
             )),
         }
     }
+    pub fn is_gpu(&self) -> bool {
+        !matches!(self, Backend::Cpu)
+    }
     fn name(&self) -> &'static str {
         match self {
             Backend::Cpu => "cpu",
@@ -84,6 +87,11 @@ pub struct OnnxConfig {
     pub threads: usize,
     /// ONNX Runtime shared library; `None` = `ORT_DYLIB_PATH`.
     pub dylib_path: Option<PathBuf>,
+    /// Always run `batch_size` rows (short batches padded with empty planes). Use on GPU:
+    /// ONNX Runtime's CUDA path re-plans (~35 ms for a 20x256 net) whenever the input shape
+    /// changes, which costs far more than the padding. Rows are independent, so results are
+    /// the same either way. `Backend::is_gpu()` is the usual setting.
+    pub fixed_shape: bool,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -99,6 +107,9 @@ pub struct OnnxEvaluator {
     /// Model metadata (`checkpoint_id`, `rules_version`, ...), recorded by callers.
     pub metadata: Vec<(String, String)>,
     buf: Vec<f32>,
+    /// Cumulative seconds: encode, session.run, output extraction.
+    times: [f64; 3],
+    calls: u64,
 }
 
 /// One ONNX Runtime environment per process (the shared library can be loaded only once).
@@ -121,6 +132,14 @@ fn environment(dylib: Option<&Path>) -> Result<&'static Environment, String> {
 
 fn providers(backend: &Backend, batch: usize) -> Vec<ExecutionProviderDispatch> {
     let shape = |n: usize| format!("{INPUT_NAME}:{n}x15x10x9");
+    // ONNX Runtime names cached engines by graph only: a different batch profile would
+    // rebuild (minutes) and overwrite the engine, so each batch size gets its own directory
+    let engine_dir = |dir: &PathBuf| {
+        let d = dir.join(format!("batch{batch}"));
+        // best effort: if it cannot be created, TensorRT reports the cache error itself
+        let _ = std::fs::create_dir_all(&d);
+        d
+    };
     match backend {
         Backend::Cpu => vec![CPU::default().build()],
         Backend::Cuda { device } => vec![CUDA::default()
@@ -136,9 +155,9 @@ fn providers(backend: &Backend, batch: usize) -> Vec<ExecutionProviderDispatch> 
                 .with_device_id(*device)
                 .with_fp16(*fp16)
                 .with_engine_cache(true)
-                .with_engine_cache_path(cache_dir.display())
+                .with_engine_cache_path(engine_dir(cache_dir).display())
                 .with_timing_cache(true)
-                .with_timing_cache_path(cache_dir.display())
+                .with_timing_cache_path(engine_dir(cache_dir).display())
                 .with_profile_min_shapes(shape(1))
                 .with_profile_opt_shapes(shape(batch))
                 .with_profile_max_shapes(shape(batch))
@@ -214,85 +233,107 @@ impl OnnxEvaluator {
             value_head,
             metadata,
             buf: vec![0.0; batch * OBS_V1_LEN],
+            times: [0.0; 3],
+            calls: 0,
         })
     }
 
-    fn run_chunk(&mut self, chunk: &[&Position]) -> Result<Vec<EvalOutput>, String> {
+    /// Evaluate `chunk` (at most `batch_size` positions), appending to `out`.
+    fn run_chunk(&mut self, chunk: &[&Position], out: &mut FlatEval) -> Result<(), String> {
         let n = chunk.len();
+        let rows = if self.cfg.fixed_shape {
+            n.max(self.cfg.batch_size.max(1))
+        } else {
+            n
+        };
+        let t0 = std::time::Instant::now();
         let mut data = std::mem::take(&mut self.buf);
-        data.resize(n * OBS_V1_LEN, 0.0);
+        data.clear();
+        data.resize(rows * OBS_V1_LEN, 0.0);
         for (i, p) in chunk.iter().enumerate() {
             p.encode_v1_15planes(&mut data[i * OBS_V1_LEN..(i + 1) * OBS_V1_LEN]);
         }
-        let input = Tensor::from_array(([n, 15usize, 10, 9], data)).map_err(|e| e.to_string())?;
+        let input =
+            Tensor::from_array(([rows, 15usize, 10, 9], data)).map_err(|e| e.to_string())?;
+        let t1 = std::time::Instant::now();
         let outputs = self
             .session
             .run(ort::inputs![INPUT_NAME => input])
             .map_err(|e| e.to_string())?;
+        let t2 = std::time::Instant::now();
         let (_, policy) = outputs[POLICY_NAME]
             .try_extract_tensor::<f32>()
             .map_err(|e| e.to_string())?;
-        if policy.len() != n * NUM_ACTIONS {
+        if policy.len() != rows * NUM_ACTIONS {
             return Err(format!(
                 "policy output has {} values, expected {}",
                 policy.len(),
-                n * NUM_ACTIONS
+                rows * NUM_ACTIONS
             ));
         }
-        let values: Vec<f32> = match self.value_head {
+        out.policy.extend_from_slice(&policy[..n * NUM_ACTIONS]);
+        match self.value_head {
             ValueHead::Value => {
                 let (_, v) = outputs[VALUE_NAME]
                     .try_extract_tensor::<f32>()
                     .map_err(|e| e.to_string())?;
-                if v.len() != n {
-                    return Err(format!("value output has {} values, expected {n}", v.len()));
+                if v.len() != rows {
+                    return Err(format!("value output has {} values, expected {rows}", v.len()));
                 }
-                v.iter().map(|x| x.clamp(-1.0, 1.0)).collect()
+                out.value.extend(v[..n].iter().map(|x| x.clamp(-1.0, 1.0)));
             }
             ValueHead::Wdl => {
                 let (_, w) = outputs[WDL_NAME]
                     .try_extract_tensor::<f32>()
                     .map_err(|e| e.to_string())?;
-                if w.len() != 3 * n {
+                if w.len() != 3 * rows {
                     return Err(format!(
                         "wdl output has {} values, expected {}",
                         w.len(),
-                        3 * n
+                        3 * rows
                     ));
                 }
-                w.chunks(3)
-                    .map(|l| {
-                        let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                        let e: Vec<f32> = l.iter().map(|x| (x - m).exp()).collect();
-                        (e[0] - e[2]) / (e[0] + e[1] + e[2])
-                    })
-                    .collect()
+                out.value.extend(w[..3 * n].chunks(3).map(|l| {
+                    let m = l.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                    let e: Vec<f32> = l.iter().map(|x| (x - m).exp()).collect();
+                    (e[0] - e[2]) / (e[0] + e[1] + e[2])
+                }));
             }
+        }
+        let t3 = std::time::Instant::now();
+        self.times[0] += (t1 - t0).as_secs_f64();
+        self.times[1] += (t2 - t1).as_secs_f64();
+        self.times[2] += (t3 - t2).as_secs_f64();
+        self.calls += 1;
+        Ok(())
+    }
+
+    /// Evaluate into flat buffers, reporting runtime errors instead of panicking.
+    pub fn try_evaluate_flat(&mut self, batch: &[&Position]) -> Result<FlatEval, String> {
+        let max = self.cfg.batch_size.max(1);
+        let mut out = FlatEval {
+            policy: Vec::with_capacity(batch.len() * NUM_ACTIONS),
+            value: Vec::with_capacity(batch.len()),
         };
-        Ok(values
-            .into_iter()
-            .enumerate()
-            .map(|(i, value)| EvalOutput {
-                policy_logits: policy[i * NUM_ACTIONS..(i + 1) * NUM_ACTIONS].to_vec(),
-                value,
-            })
-            .collect())
+        for chunk in batch.chunks(max) {
+            self.run_chunk(chunk, &mut out)?;
+        }
+        Ok(out)
     }
 
     /// Evaluate, reporting runtime errors instead of panicking.
     pub fn try_evaluate(&mut self, batch: &[&Position]) -> Result<Vec<EvalOutput>, String> {
-        let max = self.cfg.batch_size.max(1);
-        let mut out = Vec::with_capacity(batch.len());
-        for chunk in batch.chunks(max) {
-            out.extend(self.run_chunk(chunk)?);
-        }
-        Ok(out)
+        self.try_evaluate_flat(batch).map(FlatEval::into_outputs)
     }
 }
 
 impl Evaluator for OnnxEvaluator {
     fn evaluate(&mut self, batch: &[&Position]) -> Vec<EvalOutput> {
         self.try_evaluate(batch)
+            .unwrap_or_else(|e| panic!("ONNX evaluation failed: {e}"))
+    }
+    fn evaluate_flat(&mut self, batch: &[&Position]) -> FlatEval {
+        self.try_evaluate_flat(batch)
             .unwrap_or_else(|e| panic!("ONNX evaluation failed: {e}"))
     }
     fn preferred_batch_size(&self) -> usize {
@@ -312,5 +353,11 @@ impl Evaluator for OnnxEvaluator {
                     .unwrap_or_default()
             });
         format!("onnx({id},{})", self.cfg.backend.name())
+    }
+    fn profile(&self) -> Option<String> {
+        Some(format!(
+            "onnx runs {} encode {:.1}s run {:.1}s extract {:.1}s",
+            self.calls, self.times[0], self.times[1], self.times[2]
+        ))
     }
 }

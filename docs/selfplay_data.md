@@ -16,14 +16,18 @@ make xq-selfplay
 
 等价于 `cd rust && cargo build --release -p xq-selfplay --features onnx`。
 
-生成（第四轮蒸馏模型、CUDA）：
+生成（第四轮蒸馏模型、TensorRT FP16）：
 
 ```bash
 python scripts/gen_selfplay_data.py --out data/selfplay/run1 --games 1000 --seed 1 \
-    --weights runs/distill_v4_pooled_20x256/train/xq_20x256_1c279dfad80b_s300000.onnx --backend cuda
+    --weights runs/distill_v4_pooled_20x256/train/xq_20x256_1c279dfad80b_s300000.onnx \
+    --backend tensorrt --trt-cache trt_cache --parallel 256 --game-minibatch 4
 ```
 
 ONNX Runtime 库从 `--ort-lib` 或 `ORT_DYLIB_PATH` 取，和 xq-uci 一样，GPU 要用 onnxruntime-gpu 的库。
+
+- **`--backend tensorrt`**：需要 TensorRT 10 的库，安装方法和库路径见 `docs/selfplay_profile.md` 文末。
+- **没装 TensorRT 时**：用 `--backend cuda`，速度约为 TensorRT 的四分之一。也可以配合 `scripts/export_onnx.py --fp16` 导出的 FP16 模型，速度约为 TensorRT 的一半。
 
 中断后原样加 `--resume` 重跑。要求配置、种子和网络都和原来一致；已下完的对局保留，缺的对局补下。
 
@@ -37,11 +41,12 @@ make selfplay-data-smoke
 
 一个进程同时下 `--parallel` 盘，每盘有自己的搜索树：
 
-1. 每一轮，每盘棋的搜索收集至多 `game_minibatch` 个叶子；
-2. 所有叶子凑成一批送进网络，超过 `--nn-batch` 时分块；
-3. 结果交还各自的搜索树。
+1. 对局轮流分到 `--pipeline` 个组（默认 2）；
+2. 每一轮，一组里每盘棋的搜索收集至多 `game_minibatch` 个叶子；
+3. 这一组的叶子凑成一批，交给推理线程送进网络；超过 `--nn-batch` 时分块。`--nn-batch` 默认取一组的整批大小；
+4. 网络算这一组时，主线程处理别的组。结果回来后交还各自的搜索树。
 
-全程单线程，所以结果可以复现。每盘棋只取决于它的编号、种子，以及网络对它自己局面的输出，和同批里有哪些别的对局无关。用 CPU 随机网络时逐位一致，有测试保证；GPU 上不同批次的浮点结果可能有极小差异。
+搜索只在主线程里做，所以结果可以复现。每盘棋只取决于它的编号、种子，以及网络对它自己局面的输出，和分组、同批里有哪些别的对局都无关。用 CPU 随机网络时逐位一致，有测试保证；GPU 上不同批次的浮点结果可能有极小差异。
 
 每一步：
 
@@ -69,7 +74,7 @@ make selfplay-data-smoke
 
 搜索的其他参数（cpuct、FPU、策略温度）用 Lc0 的默认值，记录在 manifest 的 `engine.config` 里。
 
-`--parallel`（同时下几盘）、`--nn-batch`（网络批大小上限）、后端和库路径只影响速度，不算数据语义。
+`--parallel`（同时下几盘）、`--pipeline`（分几组）、`--nn-batch`（网络批大小）、后端和库路径只影响速度，不算数据语义。FP16 后端的输出和 FP32 有极小差异（`docs/selfplay_profile.md` 第 3 节），引擎头信息里记录了后端。
 
 ## 文件格式
 
@@ -119,16 +124,14 @@ Rust 端（`rust/xq-search/tests/search.rs`）：
 
 另外做过一次较大的核对：随机网络 120 局、13149 个局面，没有非法着法。重放核对 120 局的终局判定，和 Python 参考实现全部一致，终局原因包括将死、重复判和、子力不足。
 
-## 实测吞吐（RTX 5070 Ti，第四轮 20x256 网络，CUDA FP32，默认生成参数）
+## 实测吞吐（RTX 5070 Ti，第四轮 20x256 网络，默认生成参数）
 
-| `--parallel` / `game_minibatch` / `--nn-batch` | 步/秒 | 推理/秒 | 平均批大小 | GPU 占用 |
-|---|---|---|---|---|
-| 128 / 8 / 2048 | 25 | 5740 | 约 1000 | — |
-| 128 / 8 / 256 | 23 | 5930 | 约 1000（分块 256） | 87% |
-| **64 / 4 / 256** | **27** | 5830 | 253 | 87% |
-| 256 / 4 / 256 | 20 | 5900 | 约 1000（分块 256） | 89% |
+S1 的剖析和提速过程见 `docs/selfplay_profile.md`。
 
-- 最好的一档约 **27 步/秒，相当于每小时约 9.7 万步**。其中四分之一是完整搜索，即每小时约 2.4 万个训练局面。
+| 后端和配置 | 步/秒 | 推理/秒 |
+|---|---|---|
+| S0：CUDA FP32，64 盘 / 4 / 批 256 | 27 | 5 830 |
+| **TensorRT FP16，256 盘 / 4 / `--pipeline 2`（推荐）** | **119** | **23 400** |
+
+- 推荐配置每小时约 43 万步。其中四分之一是完整搜索，约 10 万个训练局面/小时。
 - 作为对比，原来每局一个 xq-uci 进程、每步 800 次模拟，只有 4.8 步/秒。
-- 显卡已经接近跑满，每秒约 5900 次推理。这比 Python 里单独测的纯推理上限（批 256 时约 9600 次/秒）低，原因留给 S1 分析。
-- 离方案里的目标（约 80 步/秒、2.5 万次推理/秒）还差约 3 倍，接下来靠 S1 解决：性能剖析、FP16 / TensorRT、NN 缓存。

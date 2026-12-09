@@ -1,10 +1,14 @@
 //! xq-selfplay: self-play game generator (docs/selfplay_data.md).
 //!
-//! One process plays many games at once. Every game owns its own search tree; each round,
-//! every unfinished search contributes up to `--game-minibatch` leaves, all leaves go to the
-//! network in one batch, and the results are handed back to their trees. Everything runs on
-//! one thread, so a run is reproducible: a game depends only on its id, the seed and the
-//! network outputs for its own positions (not on which other games share the batch).
+//! One process plays many games at once. Every game owns its own search tree. Games are dealt
+//! round-robin into `--pipeline` groups; each round, every unfinished search of a group
+//! contributes up to `--game-minibatch` leaves, the group's leaves go to the network in one
+//! batch (on an evaluator thread), and the results are handed back to their trees. While the
+//! network works on one group, the main thread serves the others. All searching happens on
+//! the main thread, so a run is reproducible: a game depends only on its id, the seed and the
+//! network outputs for its own positions (not on grouping or on which games share a batch).
+//! `--nn-batch` defaults to one group's full batch (parallel / pipeline * game_minibatch); on
+//! GPU every network run uses that shape (docs/selfplay_profile.md).
 //!
 //! Per move (AlphaZero / KataGo style):
 //! * playout cap randomisation: with probability `--full-prob` a full search of `--visits`
@@ -21,19 +25,21 @@
 //! `{"game": {...}, "positions": [...]}` per finished game, in completion order. Progress goes
 //! to stderr. `scripts/gen_selfplay_data.py` turns this into shards with a manifest.
 //!
-//!   xq-selfplay --evaluator onnx --weights net.onnx --backend cuda --seed 1 --games 100
+//!   xq-selfplay --evaluator onnx --weights net.onnx --backend tensorrt --parallel 256 \
+//!       --game-minibatch 4 --seed 1 --games 100
 //!   xq-selfplay --evaluator random_mlp --ids-file ids.txt ...     (game ids, one per line)
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, BufRead, Write};
+use std::sync::mpsc;
 use std::time::Instant;
 
 use serde_json::{json, Value};
 use xq_core::{
-    decode_action, move_to_iccs, Position, RulesVersion, ACTION_ENCODING_V1,
+    decode_action, move_to_iccs, Position, RulesVersion, ACTION_ENCODING_V1, NUM_ACTIONS,
     OBSERVATION_ENCODING_V1,
 };
-use xq_nn::{Evaluator, RandomMlp, UniformEvaluator};
+use xq_nn::{Evaluator, FlatEval, RandomMlp, UniformEvaluator};
 use xq_search::{pick_move, PendingLeaf, Rng, Search, SearchParams, SearchResult};
 
 const SELFPLAY_SCHEMA_VERSION: &str = "selfplay_v1";
@@ -242,7 +248,18 @@ impl Game {
         self.nn_evals += r.stats.nn_evals;
         let ply = self.moves.len();
         let temp = if ply < cfg.temp_plies { cfg.temp } else { 0.0 };
-        let played = pick_move(&r, temp, &mut self.rng).expect("non-terminal root has a move");
+        let Some(played) = pick_move(&r, temp, &mut self.rng) else {
+            panic!(
+                "game {} ply {}: search found no move (root visits {}, children {}, terminal visits {:?}); fen {} moves {}",
+                self.id,
+                ply,
+                r.stats.playouts,
+                r.children.len(),
+                r.stats.terminal_visits,
+                self.pos().to_fen(),
+                self.moves.join(" ")
+            )
+        };
         if self.full {
             let pos = self.pos();
             let (rep_count, window_has_repeat) = repetition_fields(pos);
@@ -313,7 +330,7 @@ impl Game {
     }
 }
 
-fn make_evaluator(a: &mut Args, batch: usize, seed: u64) -> Result<Box<dyn Evaluator>, String> {
+fn make_evaluator(a: &mut Args, batch: usize, seed: u64) -> Result<Box<dyn Evaluator + Send>, String> {
     let kind = a.str("evaluator", "onnx");
     match kind.as_str() {
         "uniform" => Ok(Box::new(UniformEvaluator)),
@@ -327,7 +344,7 @@ fn make_evaluator(a: &mut Args, batch: usize, seed: u64) -> Result<Box<dyn Evalu
 }
 
 #[cfg(feature = "onnx")]
-fn make_onnx(a: &mut Args, batch: usize) -> Result<Box<dyn Evaluator>, String> {
+fn make_onnx(a: &mut Args, batch: usize) -> Result<Box<dyn Evaluator + Send>, String> {
     use xq_nn::onnx::{Backend, OnnxConfig, OnnxEvaluator};
     let weights = a.str("weights", "");
     if weights.is_empty() {
@@ -337,18 +354,20 @@ fn make_onnx(a: &mut Args, batch: usize) -> Result<Box<dyn Evaluator>, String> {
     let trt_cache = a.str("trt-cache", "trt_cache");
     let backend = Backend::parse(&a.str("backend", "cuda"), gpu, std::path::Path::new(&trt_cache))?;
     let ort = a.str("ort-lib", "");
+    let fixed_shape = backend.is_gpu();
     let ev = OnnxEvaluator::new(OnnxConfig {
         model: weights.into(),
         backend,
         batch_size: batch,
         threads: a.get("threads", 0usize)?,
         dylib_path: (!ort.is_empty()).then(|| ort.into()),
+        fixed_shape,
     })?;
     Ok(Box::new(ev))
 }
 
 #[cfg(not(feature = "onnx"))]
-fn make_onnx(_: &mut Args, _: usize) -> Result<Box<dyn Evaluator>, String> {
+fn make_onnx(_: &mut Args, _: usize) -> Result<Box<dyn Evaluator + Send>, String> {
     Err("this build has no ONNX support (cargo build --release -p xq-selfplay --features onnx)".into())
 }
 
@@ -391,7 +410,11 @@ fn run() -> Result<(), String> {
         },
     };
     let parallel = a.get("parallel", 128usize)?.max(1);
-    let nn_batch = a.get("nn-batch", 1024usize)?.max(1);
+    let pipeline = a.get("pipeline", 2usize)?.clamp(1, parallel);
+    // default: one group's full batch (every game sends game_minibatch leaves)
+    let nn_batch = a
+        .get("nn-batch", parallel.div_ceil(pipeline) * cfg.game_minibatch)?
+        .max(1);
     let progress_s = a.get("progress-every", 30f64)?;
     let ids: Vec<u64> = match a.0.remove("ids-file") {
         Some(p) => read_ids(&p)?,
@@ -419,16 +442,19 @@ fn run() -> Result<(), String> {
         "seed": cfg.seed,
         "config": cfg.to_json(),
         "parallel": parallel,
+        "pipeline": pipeline,
         "nn_batch": nn_batch,
     }});
     writeln!(so, "{header}").map_err(|e| e.to_string())?;
     so.flush().map_err(|e| e.to_string())?;
 
     let mut queue: VecDeque<u64> = ids.into();
-    let mut slots: Vec<Game> = Vec::new();
-    while slots.len() < parallel {
+    // games are dealt round-robin into `pipeline` groups; while the network evaluates one
+    // group's batch (on its own thread), the search works on the others
+    let mut groups: Vec<Vec<Game>> = (0..pipeline).map(|_| Vec::new()).collect();
+    for k in 0..parallel {
         match queue.pop_front() {
-            Some(id) => slots.push(Game::new(id, &cfg)),
+            Some(id) => groups[k % pipeline].push(Game::new(id, &cfg)),
             None => break,
         }
     }
@@ -436,74 +462,125 @@ fn run() -> Result<(), String> {
     let mut last_report = Instant::now();
     let (mut done_games, mut done_positions, mut moves, mut evals, mut batches) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut reasons: BTreeMap<String, u64> = BTreeMap::new();
-    while !slots.is_empty() {
-        // gather leaves from every game; games whose search is complete play their move
-        let mut pending: Vec<(usize, Vec<PendingLeaf>)> = Vec::new();
-        let mut i = 0;
-        while i < slots.len() {
-            let g = &mut slots[i];
-            let leaves = g.search.gather(cfg.game_minibatch, g.target);
-            if !leaves.is_empty() {
-                pending.push((i, leaves));
-                i += 1;
-                continue;
+    // cumulative seconds on the main thread: gather (incl. finishing moves / writing games),
+    // waiting for the network, apply
+    let mut prof = [0.0f64; 3];
+    let (req_tx, req_rx) = mpsc::channel::<Vec<Position>>();
+    let (res_tx, res_rx) = mpsc::channel::<(FlatEval, Option<String>)>();
+    let ev_profile = std::thread::scope(|sc| -> Result<Option<String>, String> {
+        let worker = sc.spawn(move || {
+            for batch in req_rx {
+                let refs: Vec<&Position> = batch.iter().collect();
+                let outs = ev.evaluate_flat(&refs);
+                if res_tx.send((outs, ev.profile())).is_err() {
+                    break;
+                }
             }
-            moves += 1;
-            if let Some(line) = g.finish_move(&cfg) {
-                done_games += 1;
-                done_positions += line["positions"].as_array().map_or(0, |p| p.len()) as u64;
-                *reasons
-                    .entry(line["game"]["reason"].as_str().unwrap_or("?").to_string())
-                    .or_insert(0) += 1;
-                writeln!(so, "{line}").map_err(|e| e.to_string())?;
-                so.flush().map_err(|e| e.to_string())?;
-                match queue.pop_front() {
-                    Some(id) => slots[i] = Game::new(id, &cfg),
-                    None => {
-                        slots.remove(i);
-                        // the removed slot's successors shift down: fix indices already taken
-                        for p in pending.iter_mut() {
-                            if p.0 > i {
-                                p.0 -= 1;
+            ev.profile()
+        });
+        // groups with a batch at the network, oldest first, with the leaves to apply
+        let mut in_flight: VecDeque<(usize, Vec<(usize, Vec<PendingLeaf>)>)> = VecDeque::new();
+        loop {
+            let tg = Instant::now();
+            for gi in 0..pipeline {
+                if in_flight.iter().any(|(g, _)| *g == gi) {
+                    continue;
+                }
+                let slots = &mut groups[gi];
+                // gather leaves from every game; games whose search is complete play their move
+                let mut pending: Vec<(usize, Vec<PendingLeaf>)> = Vec::new();
+                let mut i = 0;
+                while i < slots.len() {
+                    let g = &mut slots[i];
+                    let leaves = g.search.gather(cfg.game_minibatch, g.target);
+                    if !leaves.is_empty() {
+                        pending.push((i, leaves));
+                        i += 1;
+                        continue;
+                    }
+                    moves += 1;
+                    if let Some(line) = g.finish_move(&cfg) {
+                        done_games += 1;
+                        done_positions += line["positions"].as_array().map_or(0, |p| p.len()) as u64;
+                        *reasons
+                            .entry(line["game"]["reason"].as_str().unwrap_or("?").to_string())
+                            .or_insert(0) += 1;
+                        writeln!(so, "{line}").map_err(|e| e.to_string())?;
+                        so.flush().map_err(|e| e.to_string())?;
+                        match queue.pop_front() {
+                            Some(id) => slots[i] = Game::new(id, &cfg),
+                            None => {
+                                slots.remove(i);
+                                // the removed slot's successors shift down: fix indices already taken
+                                for p in pending.iter_mut() {
+                                    if p.0 > i {
+                                        p.0 -= 1;
+                                    }
+                                }
                             }
                         }
                     }
+                    // re-visit slot i: a new move (or a new game) starts gathering in this round
+                }
+                // a group with no leaves has no games left
+                if !pending.is_empty() {
+                    let batch: Vec<Position> = pending
+                        .iter()
+                        .flat_map(|(_, ls)| ls.iter().map(|l| l.pos.clone()))
+                        .collect();
+                    evals += batch.len() as u64;
+                    batches += 1;
+                    req_tx.send(batch).map_err(|_| "evaluator thread stopped")?;
+                    in_flight.push_back((gi, pending));
                 }
             }
-            // re-visit slot i: a new move (or a new game) starts gathering in this round
+            let te = Instant::now();
+            let Some((gi, pending)) = in_flight.pop_front() else {
+                break;
+            };
+            let (outs, ev_prof) = res_rx.recv().map_err(|_| "evaluator thread failed")?;
+            let ta = Instant::now();
+            let mut k = 0;
+            for (slot, leaves) in &pending {
+                let g = &mut groups[gi][*slot];
+                let r = k..k + leaves.len();
+                g.search.apply_flat(
+                    leaves,
+                    &outs.policy[r.start * NUM_ACTIONS..r.end * NUM_ACTIONS],
+                    &outs.value[r],
+                );
+                k += leaves.len();
+                g.maybe_add_noise(&cfg);
+            }
+            prof[0] += (te - tg).as_secs_f64();
+            prof[1] += (ta - te).as_secs_f64();
+            prof[2] += ta.elapsed().as_secs_f64();
+            if progress_s > 0.0 && last_report.elapsed().as_secs_f64() >= progress_s {
+                last_report = Instant::now();
+                let s = t0.elapsed().as_secs_f64();
+                eprintln!(
+                    "[{:>7.0}s] games {} positions {} moves {} ({:.1}/s) nn evals {:.0}/s avg batch {:.0} active {} {:?}",
+                    s, done_games, done_positions, moves, moves as f64 / s, evals as f64 / s,
+                    evals as f64 / batches.max(1) as f64, groups.iter().map(Vec::len).sum::<usize>(), reasons
+                );
+                eprintln!(
+                    "  main thread: gather {:.1}s wait {:.1}s apply {:.1}s | {}",
+                    prof[0], prof[1], prof[2], ev_prof.unwrap_or_default()
+                );
+            }
         }
-        if pending.is_empty() {
-            continue;
-        }
-        let batch: Vec<&Position> = pending
-            .iter()
-            .flat_map(|(_, ls)| ls.iter().map(|l| &l.pos))
-            .collect();
-        let outs = ev.evaluate(&batch);
-        evals += batch.len() as u64;
-        batches += 1;
-        let mut k = 0;
-        for (slot, leaves) in &pending {
-            let g = &mut slots[*slot];
-            g.search.apply(leaves, &outs[k..k + leaves.len()]);
-            k += leaves.len();
-            g.maybe_add_noise(&cfg);
-        }
-        if progress_s > 0.0 && last_report.elapsed().as_secs_f64() >= progress_s {
-            last_report = Instant::now();
-            let s = t0.elapsed().as_secs_f64();
-            eprintln!(
-                "[{:>7.0}s] games {} positions {} moves {} ({:.1}/s) nn evals {:.0}/s avg batch {:.0} active {} {:?}",
-                s, done_games, done_positions, moves, moves as f64 / s, evals as f64 / s,
-                evals as f64 / batches.max(1) as f64, slots.len(), reasons
-            );
-        }
-    }
+        drop(req_tx);
+        worker.join().map_err(|_| "evaluator thread panicked".to_string())
+    })?;
     let s = t0.elapsed().as_secs_f64();
     eprintln!(
         "done: games {} positions {} moves {} in {:.1}s ({:.1} moves/s, {:.0} nn evals/s, avg batch {:.0}) {:?}",
         done_games, done_positions, moves, s, moves as f64 / s.max(1e-9), evals as f64 / s.max(1e-9),
         evals as f64 / batches.max(1) as f64, reasons
+    );
+    eprintln!(
+        "main thread: gather {:.1}s wait {:.1}s apply {:.1}s | {}",
+        prof[0], prof[1], prof[2], ev_profile.unwrap_or_default()
     );
     Ok(())
 }

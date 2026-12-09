@@ -120,14 +120,36 @@ def losses(policy_logits, wdl_logits, batch: Dict[str, torch.Tensor]) -> Dict[st
     }
 
 
-def export_onnx(model: XqNet, path: str, extra_metadata: Dict[str, str] | None = None, opset: int = 17) -> None:
-    """Export per docs/nn_model_contract.md (input ``planes``; outputs ``policy_logits``, ``wdl``)."""
+class _Fp16Io(nn.Module):
+    """Runs a half-precision copy of the net behind float32 inputs/outputs (same model contract)."""
+
+    def __init__(self, net: XqNet):
+        super().__init__()
+        self.net = net.half()
+
+    def forward(self, planes: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        policy, wdl = self.net(planes.half())
+        return policy.float(), wdl.float()
+
+
+def export_onnx(
+    model: XqNet, path: str, extra_metadata: Dict[str, str] | None = None, opset: int = 17, fp16: bool = False
+) -> None:
+    """Export per docs/nn_model_contract.md (input ``planes``; outputs ``policy_logits``, ``wdl``).
+
+    ``fp16`` stores weights and computes in half precision; inputs/outputs stay float32, so the
+    file is a drop-in replacement (metadata ``precision`` = ``fp16``).
+    """
+    import copy
+
     import onnx
 
     model = model.eval().cpu()
+    cfg = model.cfg
     dummy = torch.zeros(2, IN_PLANES, 10, 9)
+    net: nn.Module = _Fp16Io(copy.deepcopy(model)) if fp16 else model
     torch.onnx.export(
-        model,
+        net,
         (dummy,),
         path,
         input_names=["planes"],
@@ -137,7 +159,13 @@ def export_onnx(model: XqNet, path: str, extra_metadata: Dict[str, str] | None =
         dynamo=False,
     )
     m = onnx.load(path)
-    meta = {**VERSION_METADATA, "net": model.cfg.tag(), "net_config": str(asdict(model.cfg)), **(extra_metadata or {})}
+    meta = {
+        **VERSION_METADATA,
+        "net": cfg.tag(),
+        "net_config": str(asdict(cfg)),
+        "precision": "fp16" if fp16 else "fp32",
+        **(extra_metadata or {}),
+    }
     del m.metadata_props[:]
     for k, v in meta.items():
         p = m.metadata_props.add()
