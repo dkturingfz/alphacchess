@@ -91,6 +91,17 @@ class _Stream(IterableDataset):
         work = [(ds, s) for ds in datasets for s in ds.shards]
         mine = work[wid::nw] or work  # more workers than shards: share
         epoch = 0
+        if datasets and all(ds.kind == "selfplay" for ds in datasets) and len(datasets) > 1:
+            # several self-play generations: one shuffled pool of all their shards, so
+            # batches mix generations (distillation data keeps the per-directory order)
+            while True:
+                yield from selfplay_pool_batches(
+                    mine, batch_size, self.cfg.selfplay_targets, self.cfg.shuffle_buffer,
+                    self.epoch_seed * 1_000_003 + epoch * 7919 + wid, self.cfg.val_permille, self.want_val,
+                )
+                epoch += 1
+                if not endless:
+                    return
         while True:
             for ds in datasets:
                 shards = [s for d, s in mine if d is ds]
@@ -127,6 +138,34 @@ class _Stream(IterableDataset):
             if set(bd) != set(bs):
                 raise ValueError(f"distill / self-play batches differ in arrays: {sorted(bd)} vs {sorted(bs)}")
             yield {k: np.concatenate([bd[k], bs[k]]) for k in bd}
+
+
+def selfplay_pool_batches(work, batch_size: int, targets_cfg: SelfplayTargetConfig, shuffle_buffer: int,
+                          seed: int, val_permille: int, want_val: bool) -> Iterator[Dict[str, np.ndarray]]:
+    """One pass over self-play shards of several datasets in a random order, through one
+    shuffle buffer (``work``: (dataset, shard) pairs)."""
+    import random
+
+    from alphacchess.distill_loader import _encoder, batched, encode_batch, shuffled
+    from alphacchess.selfplay_loader import drop_reason as sp_drop
+
+    rng = random.Random(seed)
+    work = list(work)
+    rng.shuffle(work)
+    filters = {id(ds): ds.split_filter(val_permille, want_val) for ds, _ in work}
+    tfun = {id(ds): ds.targets(targets_cfg) for ds, _ in work}
+
+    def recs():
+        for ds, shard in work:
+            f = filters[id(ds)]
+            for r in ds.records([shard]):
+                if not sp_drop(r, targets_cfg) and f(r["game_id"]):
+                    r["_t"] = id(ds)
+                    yield r
+
+    enc = _encoder()
+    for group in batched(shuffled(recs(), shuffle_buffer, rng), batch_size):
+        yield encode_batch(group, lambda r: tfun[r["_t"]](r), enc, targets_cfg.with_legal_mask)
 
 
 def mixed_distill_count(cfg: TrainConfig, has_distill: bool, has_selfplay: bool) -> Optional[int]:

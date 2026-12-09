@@ -1,0 +1,16 @@
+{
+  "name": "rl_smoke",
+  "description": "Minutes-scale end-to-end check of the self-play RL loop: starts from the pipeline_smoke network (run configs/pipeline_smoke.json first) and plays two tiny generations.",
+  "start": {"run": "smoke"},
+  "distill_data_from": ["smoke"],
+  "generations": 2,
+  "selfplay": {"games": 24, "seed": 100, "visits": 64, "fast_visits": 16, "full_prob": 0.5, "noise_alpha": 0.3,
+               "noise_eps": 0.25, "temp": 1.0, "temp_plies": 12, "max_plies": 160, "tree_reuse": 1, "game_minibatch": 4},
+  "train": {"net": "4x32", "steps": 60, "batch_size": 128, "lr": 0.0005, "lr_final_frac": 0.1, "warmup_steps": 10,
+            "val_permille": 100, "val_batches": 2, "eval_every": 30, "log_every": 20, "ckpt_every": 30,
+            "shuffle_buffer": 2000, "loader_workers": 0, "distill_fraction": 0.2, "replay_window": 0},
+  "gate": {"pairs": 2, "visits": 64, "minibatch": 16, "opening_plies": 2, "max_plies": 160, "seed": 500,
+           "promote_score": 0.5},
+  "benchmark": {"every": 2, "pairs": 1, "visits": 64, "minibatch": 16, "opening_plies": 2, "max_plies": 160,
+                "seed": 7, "opponents": ["depth 1"]}
+}

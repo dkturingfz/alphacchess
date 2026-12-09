@@ -5,7 +5,7 @@ validate: validate-fen-assets
 validate-fen-assets:
 	python scripts/check_fen_assets.py
 
-.PHONY: rust-test rust-python crosscheck-rust selfplay-smoke xq-selfplay selfplay-data-smoke xq-uci match-pikafish onnx-test xq-uci-onnx distill-smoke train-smoke pipeline-smoke
+.PHONY: rl-smoke rust-test rust-python crosscheck-rust selfplay-smoke xq-selfplay selfplay-data-smoke xq-uci match-pikafish onnx-test xq-uci-onnx distill-smoke train-smoke pipeline-smoke
 
 # Rust core: unit/integration tests (incl. perft(4) in release)
 rust-test:
@@ -65,3 +65,8 @@ xq-uci-onnx:
 # One-click pipeline smoke run (needs PIKAFISH_PATH, torch, onnx, onnxruntime); see docs/pipeline.md
 pipeline-smoke:
 	python scripts/pipeline.py --config configs/pipeline_smoke.json --root rust/target/pipeline_runs
+
+# Self-play RL loop, two tiny generations (docs/rl_loop.md); needs the start network in runs/smoke:
+#   python scripts/pipeline.py --config configs/pipeline_smoke.json --pikafish <path>
+rl-smoke:
+	python scripts/rl_loop.py --config configs/rl_smoke.json --backend cpu --device cpu --parallel 24
