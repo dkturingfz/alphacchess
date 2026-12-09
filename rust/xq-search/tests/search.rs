@@ -1,6 +1,6 @@
 use xq_core::{encode_action, iccs_to_move, Position, RulesVersion, NUM_ACTIONS};
 use xq_nn::{EvalOutput, Evaluator, RandomMlp, UniformEvaluator};
-use xq_search::{pick_move, search, Rng, SearchParams};
+use xq_search::{pick_move, search, Rng, Search, SearchParams};
 
 fn act(m: &str) -> u16 {
     let (f, t) = iccs_to_move(m).unwrap();
@@ -145,4 +145,78 @@ fn visit_budget_exact_with_terminals_and_batches() {
             assert_eq!(s, visits - 1, "mb {mb} visits {visits}");
         }
     }
+}
+
+/// Tree reuse keeps the chosen subtree's statistics and the search continues exactly.
+#[test]
+fn tree_reuse_keeps_subtree_and_budget() {
+    let p = Position::startpos(RulesVersion::V2);
+    let mut ev = RandomMlp::new(5, 16, 8);
+    let params = SearchParams {
+        minibatch_size: 8,
+        ..SearchParams::default()
+    };
+    let mut s = Search::new(&p, params);
+    let r = s.run(&mut ev, 400);
+    let best = r.best_action.unwrap();
+    let kept = r.children.iter().find(|c| c.action == best).unwrap().visits;
+    s.advance(best);
+    assert_eq!(s.root_visits(), kept);
+    let mut after = p.clone();
+    let (f, t) = xq_core::decode_action(best);
+    after.make_move(f, t);
+    assert_eq!(s.root_position().to_fen(), after.to_fen());
+    assert_eq!(s.root_position().game_ply(), 1);
+    let r2 = s.run(&mut ev, 400);
+    assert_eq!(r2.stats.playouts, 400);
+    let sum: u32 = r2.children.iter().map(|c| c.visits).sum();
+    assert_eq!(sum, 399);
+    assert!(r2.root_orig_q.is_some());
+    // a move never searched: fresh tree
+    let unseen = r2.children.iter().find(|c| c.visits == 0).map(|c| c.action);
+    if let Some(a) = unseen {
+        s.advance(a);
+        assert_eq!(s.root_visits(), 0);
+    }
+}
+
+/// A repetition verdict cached inside the tree (cycle starting below the root, judged at
+/// its 2nd occurrence) must be re-judged when the root moves past the cycle start: then the
+/// cycle crosses the root and the same position is no longer terminal (it would take a 3rd
+/// occurrence).
+#[test]
+fn tree_reuse_rejudges_cached_repetition_verdicts() {
+    let root = pos("3k5/9/R8/9/9/9/9/9/9/5K3 w", "");
+    let line = ["a7a9", "d9d8", "a9a8", "d8d9", "a8a9"].map(act).to_vec();
+    let mut ev = Scripted(line.clone());
+    let mut s = Search::new(&root, SearchParams::default());
+    let r = s.run(&mut ev, 3000);
+    assert!(r.stats.terminal_visits.get("perpetual_check").copied().unwrap_or(0) > 0);
+    // after these 6 plies the root position repeats the 2-ply one (cycle start inside
+    // the original tree): judged in the tree, cached as terminal
+    for &a in &["a7a9", "d9d8", "a9a8", "d8d9", "a8a9", "d9d8"].map(act) {
+        s.advance(a);
+    }
+    assert!(s.root_visits() > 0, "the cycle node was searched and kept");
+    assert!(s.root_position().outcome().is_none(), "a root-crossing 2-fold is not terminal");
+    let more = s.root_visits() + 50;
+    let r = s.run(&mut ev, more);
+    assert!(s.root_children() > 0, "stale verdict dropped: the node is expanded now");
+    assert!(r.best_action.is_some());
+}
+
+#[test]
+fn root_noise_keeps_a_distribution() {
+    let p = Position::startpos(RulesVersion::V2);
+    let mut s = Search::new(&p, SearchParams::default());
+    s.run(&mut RandomMlp::new(2, 16, 1), 1);
+    let n = s.root_children();
+    assert_eq!(n, 44);
+    let mut noise = vec![0.0f32; n];
+    noise[3] = 1.0;
+    s.add_root_noise(&noise, 0.25);
+    let r = s.snapshot();
+    let sum: f32 = r.children.iter().map(|c| c.prior).sum();
+    assert!((sum - 1.0).abs() < 1e-4);
+    assert!(r.children[3].prior >= 0.25);
 }

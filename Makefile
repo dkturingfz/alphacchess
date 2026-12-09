@@ -5,7 +5,7 @@ validate: validate-fen-assets
 validate-fen-assets:
 	python scripts/check_fen_assets.py
 
-.PHONY: rust-test rust-python crosscheck-rust selfplay-smoke xq-uci match-pikafish onnx-test xq-uci-onnx distill-smoke train-smoke pipeline-smoke
+.PHONY: rust-test rust-python crosscheck-rust selfplay-smoke xq-selfplay selfplay-data-smoke xq-uci match-pikafish onnx-test xq-uci-onnx distill-smoke train-smoke pipeline-smoke
 
 # Rust core: unit/integration tests (incl. perft(4) in release)
 rust-test:
@@ -23,6 +23,15 @@ crosscheck-rust:
 # End-to-end smoke: random network -> MCTS (in-tree rule judgement) -> self-play JSONL
 selfplay-smoke:
 	cd rust && cargo run --release -p xq-search --example selfplay -- --games 2 --visits 200 --out target/selfplay_smoke.jsonl
+
+# Self-play generator (batched, many games per process) -> rust/target/release/xq-selfplay
+xq-selfplay:
+	cd rust && cargo build --release -p xq-selfplay --features onnx
+
+# Self-play data smoke run with the CPU random network (no GPU / Pikafish); docs/selfplay_data.md
+selfplay-data-smoke: xq-selfplay
+	python scripts/gen_selfplay_data.py --out rust/target/selfplay_data_smoke --overwrite --games 8 --parallel 4 \
+		--evaluator random_mlp --visits 64 --fast-visits 16 --max-plies 120 --progress-every 0
 
 # UCI engine binary -> rust/target/release/xq-uci
 xq-uci:

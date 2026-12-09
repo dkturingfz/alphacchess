@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["xq-core", "xq-nn", "xq-search", "xq-uci"]
+members = ["xq-core", "xq-nn", "xq-search", "xq-uci", "xq-selfplay"]
 
 [profile.release]
 opt-level = 3

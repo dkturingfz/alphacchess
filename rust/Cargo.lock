@@ -396,6 +396,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "xq-selfplay"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "xq-core",
+ "xq-nn",
+ "xq-search",
+]
+
+[[package]]
 name = "xq-uci"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,20 @@
+[package]
+name = "xq-selfplay"
+version = "0.1.0"
+edition = "2021"
+description = "Self-play game generator: many games in one process sharing batched network evaluation"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "xq-selfplay"
+path = "src/main.rs"
+
+[dependencies]
+xq-core = { path = "../xq-core" }
+xq-nn = { path = "../xq-nn" }
+xq-search = { path = "../xq-search" }
+serde_json = "1"
+
+[features]
+onnx = ["xq-nn/onnx"]

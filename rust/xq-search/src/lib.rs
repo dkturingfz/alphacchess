@@ -14,15 +14,20 @@
 //!   "two-fold = draw" shortcut is NOT used: it is wrong for Xiangqi.
 //! * The tree is a plain tree (no transposition DAG), because the Xiangqi verdict of a
 //!   position depends on its path. A terminal verdict is cached in its node, which is valid
-//!   since a node's depth and path never change while this tree lives (no tree reuse yet;
-//!   TODO(tree-reuse): re-judge cached repetition verdicts when the root moves).
+//!   since a node's depth and path never change while the root stays put. When the root
+//!   moves ([`Search::advance`], tree reuse in self-play), cached verdicts are dropped and
+//!   re-judged on the next visit: a repetition cycle that lay inside the tree may now cross
+//!   the root, which needs one more occurrence (a verdict can vanish, never appear).
+//! * Step API for self-play: [`Search::gather`] collects up to N leaves, the caller evaluates
+//!   them (possibly batched with other games' leaves) and hands the outputs to
+//!   [`Search::apply`]. [`Search::run_limited`] is the same loop with its own evaluator.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use xq_core::{decode_action, Position, Reason, NUM_ACTIONS};
-use xq_nn::Evaluator;
+use xq_nn::{EvalOutput, Evaluator};
 
 #[derive(Clone, Debug)]
 pub struct SearchParams {
@@ -72,6 +77,8 @@ struct Node {
     n_in_flight: u32,
     /// Sum of values from the point of view of the side that moved INTO this node.
     w: f64,
+    /// Raw network value for the side to move at this node (NaN until expanded).
+    orig_q: f32,
     first_child: u32,
     num_children: u16,
     state: NodeState,
@@ -88,6 +95,7 @@ impl Node {
             n: 0,
             n_in_flight: 0,
             w: 0.0,
+            orig_q: f32::NAN,
             first_child: 0,
             num_children: 0,
             state: NodeState::Unexpanded,
@@ -131,6 +139,8 @@ pub struct SearchResult {
     pub best_action: Option<u16>,
     /// Root value for the side to move (evaluator's view, refined by search).
     pub root_q: f32,
+    /// Raw network value of the root for the side to move (`None` if never evaluated).
+    pub root_orig_q: Option<f32>,
     pub children: Vec<ChildStats>,
     /// Principal variation: most-visited path from the root.
     pub pv: Vec<u16>,
@@ -155,9 +165,10 @@ pub struct Search {
     stats: SearchStats,
 }
 
-struct Leaf {
+/// A leaf waiting for evaluation (from [`Search::gather`]).
+pub struct PendingLeaf {
     node: u32,
-    pos: Position,
+    pub pos: Position,
 }
 
 impl Search {
@@ -286,6 +297,7 @@ impl Search {
             self.nodes.push(Node::new(idx, a, e / sum));
         }
         let nd = &mut self.nodes[idx as usize];
+        nd.orig_q = value;
         nd.first_child = first;
         nd.num_children = actions.len() as u16;
         nd.state = NodeState::Expanded;
@@ -318,7 +330,6 @@ impl Search {
             0 => evaluator.preferred_batch_size().max(1),
             n => n,
         };
-        let mut path = Vec::new();
         while self.nodes[0].n < visits {
             // Always finish at least the root evaluation so a best move exists.
             if self.nodes[0].n > 1 {
@@ -329,72 +340,167 @@ impl Search {
                     break;
                 }
             }
-            let mut leaves: Vec<Leaf> = Vec::new();
-            let mut collisions = 0;
-            // Pending leaves count toward the budget, so the root ends with exactly `visits`.
-            while leaves.len() < batch_size
-                && (self.nodes[0].n as usize + leaves.len()) < visits as usize
-            {
-                let (idx, depth) = self.select_leaf(&mut path);
-                self.stats.max_depth = self.stats.max_depth.max(depth);
-                if let NodeState::Terminal(v, reason) = self.nodes[idx as usize].state {
-                    *self
-                        .stats
-                        .terminal_visits
-                        .entry(reason.as_str())
-                        .or_insert(0) += 1;
-                    self.backup(idx, v);
-                    continue;
-                }
-                if self.nodes[idx as usize].n_in_flight > 1 {
-                    // Leaf already waiting for evaluation in this batch.
-                    self.cancel_in_flight(idx);
-                    self.stats.collisions += 1;
-                    collisions += 1;
-                    // (A pending leaf is always in `leaves`, so the batch is non-empty here.)
-                    if collisions > self.params.max_collisions {
-                        break;
-                    }
-                    continue;
-                }
-                let pos = self.position_at(&path);
-                if let Some(o) = pos.outcome_at_ply(depth) {
-                    // Value for the side that moved into the leaf (= opposite of side to move).
-                    let v = -(o.winner as f32) * pos.side_to_move().sign() as f32;
-                    self.nodes[idx as usize].state = NodeState::Terminal(v, o.reason);
-                    *self
-                        .stats
-                        .terminal_visits
-                        .entry(o.reason.as_str())
-                        .or_insert(0) += 1;
-                    self.backup(idx, v);
-                    continue;
-                }
-                leaves.push(Leaf { node: idx, pos });
-            }
+            let leaves = self.gather(batch_size, visits);
             if leaves.is_empty() {
                 continue;
             }
             let batch: Vec<&Position> = leaves.iter().map(|l| &l.pos).collect();
             let outs = evaluator.evaluate(&batch);
-            assert_eq!(
-                outs.len(),
-                leaves.len(),
-                "evaluator returned a wrong batch size"
-            );
-            self.stats.nn_evals += leaves.len() as u64;
-            self.stats.batches += 1;
-            for (leaf, out) in leaves.iter().zip(outs) {
-                let v = self.expand(
-                    leaf.node,
-                    &leaf.pos,
-                    &out.policy_logits,
-                    out.value.clamp(-1.0, 1.0),
-                );
-                self.backup(leaf.node, v);
-            }
+            self.apply(&leaves, &outs);
         }
         self.result(t0)
+    }
+
+    /// Collect up to `max_leaves` leaves needing evaluation, stopping early so the root
+    /// ends with exactly `visits` playouts. Terminal leaves are backed up on the spot. An
+    /// empty result means the root has reached `visits` (or is itself terminal and has
+    /// been visited `visits` times).
+    pub fn gather(&mut self, max_leaves: usize, visits: u32) -> Vec<PendingLeaf> {
+        let mut leaves: Vec<PendingLeaf> = Vec::new();
+        let mut path = Vec::new();
+        let mut collisions = 0;
+        // Pending leaves count toward the budget, so the root ends with exactly `visits`.
+        while leaves.len() < max_leaves.max(1)
+            && (self.nodes[0].n as usize + leaves.len()) < visits as usize
+        {
+            let (idx, depth) = self.select_leaf(&mut path);
+            self.stats.max_depth = self.stats.max_depth.max(depth);
+            if let NodeState::Terminal(v, reason) = self.nodes[idx as usize].state {
+                *self
+                    .stats
+                    .terminal_visits
+                    .entry(reason.as_str())
+                    .or_insert(0) += 1;
+                self.backup(idx, v);
+                continue;
+            }
+            if self.nodes[idx as usize].n_in_flight > 1 {
+                // Leaf already waiting for evaluation in this batch.
+                self.cancel_in_flight(idx);
+                self.stats.collisions += 1;
+                collisions += 1;
+                // (A pending leaf is always in `leaves`, so the batch is non-empty here.)
+                if collisions > self.params.max_collisions {
+                    break;
+                }
+                continue;
+            }
+            let pos = self.position_at(&path);
+            if let Some(o) = pos.outcome_at_ply(depth) {
+                // Value for the side that moved into the leaf (= opposite of side to move).
+                let v = -(o.winner as f32) * pos.side_to_move().sign() as f32;
+                self.nodes[idx as usize].state = NodeState::Terminal(v, o.reason);
+                *self
+                    .stats
+                    .terminal_visits
+                    .entry(o.reason.as_str())
+                    .or_insert(0) += 1;
+                self.backup(idx, v);
+                continue;
+            }
+            leaves.push(PendingLeaf { node: idx, pos });
+        }
+        leaves
+    }
+
+    /// Expand and back up `leaves` (from the last [`Search::gather`]) with their
+    /// evaluations, in the same order.
+    pub fn apply(&mut self, leaves: &[PendingLeaf], outs: &[EvalOutput]) {
+        assert_eq!(
+            outs.len(),
+            leaves.len(),
+            "evaluator returned a wrong batch size"
+        );
+        self.stats.nn_evals += leaves.len() as u64;
+        self.stats.batches += 1;
+        for (leaf, out) in leaves.iter().zip(outs) {
+            let v = self.expand(
+                leaf.node,
+                &leaf.pos,
+                &out.policy_logits,
+                out.value.clamp(-1.0, 1.0),
+            );
+            self.backup(leaf.node, v);
+        }
+    }
+
+    /// Completed playouts at the root.
+    pub fn root_visits(&self) -> u32 {
+        self.nodes[0].n
+    }
+
+    /// The position at the root (with its game history).
+    pub fn root_position(&self) -> &Position {
+        &self.root_pos
+    }
+
+    /// Number of root children once the root is expanded (0 before).
+    pub fn root_children(&self) -> usize {
+        match self.nodes[0].state {
+            NodeState::Expanded => self.nodes[0].num_children as usize,
+            _ => 0,
+        }
+    }
+
+    /// Mix `noise` (one value per root child, in child order, summing to 1) into the root
+    /// priors: `p = (1 - eps) * p + eps * noise` (AlphaZero Dirichlet exploration noise).
+    pub fn add_root_noise(&mut self, noise: &[f32], eps: f32) {
+        let range = self.children(0);
+        assert_eq!(noise.len(), range.len(), "one noise value per root child");
+        for (ci, &x) in range.zip(noise) {
+            let c = &mut self.nodes[ci];
+            c.prior = (1.0 - eps) * c.prior + eps * x;
+        }
+    }
+
+    /// Play `action` from the root and keep its subtree as the new tree (tree reuse).
+    /// Cached terminal verdicts in the kept subtree are dropped and re-judged on their
+    /// next visit (see the module notes); visit counts and values are kept.
+    pub fn advance(&mut self, action: u16) {
+        assert!(
+            self.nodes.iter().all(|n| n.n_in_flight == 0),
+            "advance with leaves in flight"
+        );
+        let child = self
+            .children(0)
+            .find(|&ci| self.nodes[ci].action == action);
+        let mut kept = Vec::new();
+        if let Some(c) = child {
+            let mut root = self.nodes[c].clone();
+            root.parent = NO_PARENT;
+            root.action = 0;
+            root.prior = 1.0;
+            kept.push(root);
+            let mut queue = std::collections::VecDeque::from([(c as u32, 0u32)]);
+            while let Some((old, new)) = queue.pop_front() {
+                let o = &self.nodes[old as usize];
+                match o.state {
+                    NodeState::Expanded => {
+                        let first = kept.len() as u32;
+                        for ci in self.children(old) {
+                            let mut n = self.nodes[ci].clone();
+                            n.parent = new;
+                            kept.push(n);
+                            queue.push_back((ci as u32, first + (ci - o.first_child as usize) as u32));
+                        }
+                        kept[new as usize].first_child = first;
+                    }
+                    NodeState::Terminal(..) => kept[new as usize].state = NodeState::Unexpanded,
+                    NodeState::Unexpanded => {}
+                }
+            }
+        } else {
+            kept.push(Node::new(NO_PARENT, 0, 1.0));
+        }
+        let (f, t) = decode_action(action);
+        self.root_pos.make_move(f, t);
+        self.nodes = kept;
+        self.stats = SearchStats::default();
+    }
+
+    /// Current result without searching further.
+    pub fn snapshot(&mut self) -> SearchResult {
+        self.result(Instant::now())
     }
 
     fn pv(&self) -> Vec<u16> {
@@ -442,6 +548,7 @@ impl Search {
             best_action,
             pv,
             root_q: self.root_q_estimate(),
+            root_orig_q: Some(self.nodes[0].orig_q).filter(|q| !q.is_nan()),
             children,
             stats: self.stats.clone(),
         }
