@@ -14,9 +14,18 @@ Everything goes to <root>/<config name>/ (default root: runs/):
   gens/gNNN/bench_*.json     the best network vs Pikafish, every `benchmark.every` generations
   state.json, report.json, report.md, rl.log
 
-Training is continuous (each candidate starts from the previous candidate, promoted or not);
+Each candidate starts from the previous candidate (`train.from`: "previous_candidate", the
+default) or from the best network (`train.from`: "best": a rejected candidate is dropped);
 self-play always uses the best network. A candidate is promoted when it scores at least
 `gate.promote_score` against the best.
+
+A run can start from any trained network and reuse self-play data already played by it:
+  "start": {"run": "rl_v1_20x256", "train_dir": "gens/g003/train",
+            "selfplay_data": ["rl_v1_20x256/data/g004", ...], "skip_first_selfplay": true}
+(`selfplay_data`: directories under the root, oldest first, every one played by the start
+network; `skip_first_selfplay`: generation 1 trains on them without playing new games).
+`benchmark.skip_if_best_unchanged`: no benchmark while the best network is the one last
+benchmarked (the matches are deterministic, so they would repeat the last result).
 
 Run the same command again after an interruption: finished steps are kept (complete data,
 exported models and match reports are reused; partial ones resumed). Machine-specific paths
@@ -65,8 +74,13 @@ def check_config(cfg: dict) -> None:
     missing = [k for k in ("name", *SECTIONS) if k not in cfg]
     if missing:
         raise SystemExit(f"config lacks {missing}")
-    if "run" not in cfg["start"]:
+    st = cfg["start"]
+    if "run" not in st:
         raise SystemExit('"start" needs "run": the pipeline run whose train/latest.pt starts the loop')
+    if set(st) - {"run", "train_dir", "selfplay_data", "skip_first_selfplay"}:
+        raise SystemExit(f"unknown start keys {sorted(set(st) - {'run', 'train_dir', 'selfplay_data', 'skip_first_selfplay'})}")
+    if st.get("skip_first_selfplay") and not st.get("selfplay_data"):
+        raise SystemExit('"start.skip_first_selfplay" needs "start.selfplay_data"')
     sp = cfg["selfplay"]
     known = {f for f in SelfplayConfig.__dataclass_fields__} | {"games", "seed"}
     if set(sp) - known:
@@ -75,6 +89,8 @@ def check_config(cfg: dict) -> None:
         raise SystemExit('"selfplay" needs "games" and "seed"')
     if "net" not in cfg["train"] or "steps" not in cfg["train"]:
         raise SystemExit('"train" needs "net" and "steps"')
+    if cfg["train"].get("from", "previous_candidate") not in ("previous_candidate", "best"):
+        raise SystemExit('"train.from" is "previous_candidate" or "best"')
     g = cfg["gate"]
     for k in ("pairs", "visits", "minibatch", "opening_plies", "max_plies", "seed", "promote_score"):
         if k not in g:
@@ -98,10 +114,11 @@ def gen_name(g: int) -> str:
 
 
 def start_network(cfg: dict, root: Path) -> dict:
-    """The start checkpoint (``<root>/<start.run>/train/latest.pt``) and its exported ONNX."""
+    """The start checkpoint (``<root>/<start.run>/<start.train_dir or train>/latest.pt``) and
+    its exported ONNX."""
     import torch
 
-    train = root / cfg["start"]["run"] / "train"
+    train = root / cfg["start"]["run"] / cfg["start"].get("train_dir", "train")
     ck_path = train / "latest.pt"
     if not ck_path.exists():
         raise PipelineError(f"start checkpoint {ck_path} missing (run the pipeline config '{cfg['start']['run']}' first)")
@@ -129,6 +146,27 @@ def distill_dirs(cfg: dict, root: Path) -> List[Path]:
         m = d / "manifest.json"
         if not m.exists() or json.loads(m.read_text()).get("status") != "complete":
             raise PipelineError(f"distillation data {d} is missing or incomplete")
+        out.append(d)
+    return out
+
+
+def imported_selfplay(cfg: dict, root: Path, start: dict) -> List[Path]:
+    """``start.selfplay_data``: complete self-play directories, all played by the start network."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    from gen_selfplay_data import file_sha256
+
+    want = file_sha256(start["onnx"])
+    out = []
+    for name in cfg["start"].get("selfplay_data", []):
+        d = root / name
+        m = d / "manifest.json"
+        if not m.exists():
+            raise PipelineError(f"imported self-play data {d} missing")
+        man = json.loads(m.read_text())
+        if man.get("status") != "complete":
+            raise PipelineError(f"imported self-play data {d} is incomplete")
+        if (man.get("network") or {}).get("weights_sha256") != want:
+            raise PipelineError(f"imported self-play data {d} was not played by the start network {start['id']}")
         out.append(d)
     return out
 
@@ -182,24 +220,39 @@ def step_selfplay(cfg: dict, env: dict, g: int, best: dict, run_dir: Path, log: 
     return out
 
 
-def selfplay_dirs(run_dir: Path, g: int) -> List[Path]:
-    return [run_dir / "data" / gen_name(i) for i in range(1, g + 1)]
+def selfplay_dirs(run_dir: Path, g: int, imported: List[Path] = ()) -> List[Path]:
+    """Training self-play data up to generation ``g``, oldest first (the replay window keeps
+    the newest): imported directories, then this run's (a skipped generation has none)."""
+    own = [run_dir / "data" / gen_name(i) for i in range(1, g + 1)]
+    return [*imported, *(d for d in own if (d / "manifest.json").exists())]
 
 
-def step_train(cfg: dict, env: dict, g: int, init_ckpt: str, run_dir: Path, root: Path, log: Log) -> dict:
+def train_start(cfg: dict, state: dict, g: int) -> str:
+    """The checkpoint candidate ``g`` is trained from."""
+    if g == 1:
+        return state["start"]["ckpt"]
+    if cfg["train"].get("from", "previous_candidate") == "best":
+        return state["generations"][g - 2]["best_after_ckpt"] if "best_after_ckpt" in state["generations"][g - 2] \
+            else state["best"]["ckpt"]
+    return state["generations"][g - 2]["candidate"]["ckpt"]
+
+
+def step_train(cfg: dict, env: dict, g: int, init_ckpt: str, run_dir: Path, root: Path, log: Log,
+               imported: List[Path] = ()) -> dict:
     t = dict(cfg["train"])
+    t.pop("from", None)
     out = run_dir / "gens" / gen_name(g) / "train"
     steps = t["steps"]
     found = sorted(out.glob(f"xq_*_s{steps}.onnx"))
     if not found:
-        data = [*distill_dirs(cfg, root), *selfplay_dirs(run_dir, g)]
+        data = [*distill_dirs(cfg, root), *selfplay_dirs(run_dir, g, imported)]
         cmd = [PY, str(ROOT / "scripts" / "train_distill.py"), "--data", *map(str, data), "--out", str(out),
                "--net", t.pop("net"), "--device", env["device"], "--init-from", init_ckpt]
         for k, v in t.items():
             cmd += ["--" + k.replace("_", "-"), str(v)]
         if (out / "latest.pt").exists():
             cmd.append("--resume")
-        log(f"{gen_name(g)} train: from {Path(init_ckpt).parent.parent.name}/{Path(init_ckpt).name}")
+        log(f"{gen_name(g)} train: from {Path(init_ckpt).parent.relative_to(root) if Path(init_ckpt).is_relative_to(root) else init_ckpt}")
         run(cmd, log)
         found = sorted(out.glob(f"xq_*_s{steps}.onnx"))
         if not found:
@@ -247,9 +300,20 @@ def step_gate(cfg: dict, env: dict, g: int, cand: dict, best: dict, run_dir: Pat
     return res
 
 
-def step_benchmark(cfg: dict, env: dict, g: int, best: dict, run_dir: Path, log: Log) -> Optional[list]:
+def last_benchmarked(state: dict) -> Optional[str]:
+    for gs in reversed(state["generations"]):
+        if gs.get("benchmark"):
+            return gs["benchmark"][0]["network"]
+    return None
+
+
+def step_benchmark(cfg: dict, env: dict, g: int, best: dict, run_dir: Path, log: Log,
+                   last_net: Optional[str] = None) -> Optional[list]:
     b = cfg.get("benchmark")
     if not b or not (g % b["every"] == 0 or g == cfg["generations"]):
+        return None
+    if b.get("skip_if_best_unchanged") and last_net == best["id"]:
+        log(f"{gen_name(g)} benchmark: best {best['id']} unchanged since its last benchmark, skipped")
         return None
     if not env.get("pikafish"):
         log(f"{gen_name(g)} benchmark: no Pikafish (--pikafish / PIKAFISH_PATH), skipped")
@@ -328,7 +392,8 @@ def save_state(state: dict, run_dir: Path) -> None:
 # ---------------------------------------------------------------------------- main
 
 
-def run_generation(cfg: dict, env: dict, state: dict, g: int, run_dir: Path, root: Path, log: Log) -> None:
+def run_generation(cfg: dict, env: dict, state: dict, g: int, run_dir: Path, root: Path, log: Log,
+                   imported: List[Path] = ()) -> None:
     """One generation; every step reuses finished outputs, so a rerun resumes where it stopped."""
     gens = state["generations"]
     gs = next((x for x in gens if x["generation"] == g), None)
@@ -343,11 +408,14 @@ def run_generation(cfg: dict, env: dict, state: dict, g: int, run_dir: Path, roo
         save_state(state, run_dir)
     t0 = time.time()
     best = gs["selfplay_network"]
-    d = step_selfplay(cfg, env, g, best, run_dir, log)
-    gs["selfplay"] = selfplay_summary(d)
+    if g == 1 and cfg["start"].get("skip_first_selfplay"):
+        log(f"{gen_name(g)} self-play: skipped, training on {len(imported)} imported directories")
+        gs["selfplay"] = None
+    else:
+        d = step_selfplay(cfg, env, g, best, run_dir, log)
+        gs["selfplay"] = selfplay_summary(d)
     save_state(state, run_dir)
-    prev = gens[g - 2]["candidate"]["ckpt"] if g > 1 else state["start"]["ckpt"]
-    cand = step_train(cfg, env, g, prev, run_dir, root, log)
+    cand = step_train(cfg, env, g, train_start(cfg, state, g), run_dir, root, log, imported)
     gs["candidate"] = cand
     gs["train"] = train_summary(cand)
     save_state(state, run_dir)
@@ -355,8 +423,9 @@ def run_generation(cfg: dict, env: dict, state: dict, g: int, run_dir: Path, roo
     if gs["gate"]["promoted"]:
         state["best"] = cand
     gs["best_after"] = state["best"]["id"]
+    gs["best_after_ckpt"] = state["best"]["ckpt"]
     save_state(state, run_dir)
-    gs["benchmark"] = step_benchmark(cfg, env, g, state["best"], run_dir, log)
+    gs["benchmark"] = step_benchmark(cfg, env, g, state["best"], run_dir, log, last_benchmarked(state))
     gs["elapsed_s"] = round(gs.get("elapsed_s", 0) + time.time() - t0, 1)
     gs["done"] = True
     save_state(state, run_dir)
@@ -399,9 +468,11 @@ def main() -> int:
         if args.pikafish and not env["pikafish"]:
             raise PipelineError(f"Pikafish not found: {args.pikafish}")
         distill_dirs(cfg, root)
-        state = load_state(run_dir, start_network(cfg, root))
+        start = start_network(cfg, root)
+        imported = imported_selfplay(cfg, root, start)
+        state = load_state(run_dir, start)
         for g in range(1, last + 1):
-            run_generation(cfg, env, state, g, run_dir, root, log)
+            run_generation(cfg, env, state, g, run_dir, root, log, imported)
             write_report(cfg, state, run_dir, log)
     except PipelineError as e:
         log(f"STOPPED: {e}")

@@ -158,3 +158,48 @@ def test_rejected_candidate_keeps_the_best(tmp_path):
     assert g2["selfplay_network"]["id"] == st["start"]["id"]
     run2 = json.loads((Path(g2["candidate"]["ckpt"]).parent / "run.json").read_text())
     assert run2["init_from"]["checkpoint_id"] == g1["candidate"]["id"]
+
+    # rl_v2-style run: start from the same network, import that run's self-play data (played by
+    # the start network), skip generation 1's self-play, and train each candidate from the best
+    v2 = {**cfg, "name": "rl_t2", "train": {**cfg["train"], "from": "best"},
+          "start": {"run": "start", "selfplay_data": ["rl_t/data/g001", "rl_t/data/g002"], "skip_first_selfplay": True}}
+    r = loop(tmp_path, v2)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
+    st = json.loads((tmp_path / "rl_t2" / "state.json").read_text())
+    h1, h2 = st["generations"]
+    assert h1["selfplay"] is None and not (tmp_path / "rl_t2" / "data" / "g001").exists()
+    assert h2["selfplay"]["games"] == CFG["selfplay"]["games"]
+    for h, n_sp in ((h1, 2), (h2, 3)):
+        run = json.loads((Path(h["candidate"]["ckpt"]).parent / "run.json").read_text())
+        # rejected candidates are dropped: both start from the best (= the start network)
+        assert run["init_from"]["checkpoint_id"] == st["start"]["id"]
+        assert sum(1 for d in run["datasets"] if d.get("kind") == "selfplay") == n_sp
+
+    # imported data must have been played by the start network
+    bad = {**v2, "name": "rl_t3", "start": {**v2["start"], "selfplay_data": ["rl_t2/data/g002"]}}
+    (tmp_path / "rl_t2" / "data" / "g002" / "manifest.json").write_text(json.dumps(
+        {**json.loads((tmp_path / "rl_t2" / "data" / "g002" / "manifest.json").read_text()),
+         "network": {"weights_sha256": "0" * 16}}))
+    r = loop(tmp_path, bad)
+    assert r.returncode == 1 and "not played by the start network" in r.stdout
+
+
+def test_benchmark_skipped_while_best_unchanged(tmp_path):
+    cfg = {**CFG, "benchmark": {**CFG["benchmark"], "skip_if_best_unchanged": True}}
+    env = {"pikafish": "/nonexistent/pikafish"}
+    best = {"id": "net_a"}
+    state = {"generations": [{"generation": 1, "benchmark": [{"network": "net_a"}]}, {"generation": 2}]}
+    log = lambda *_: None  # noqa: E731
+    # unchanged since its last benchmark: nothing is played (a match would fail on the fake engine)
+    assert rl_loop.step_benchmark(cfg, env, 2, best, tmp_path, log, rl_loop.last_benchmarked(state)) is None
+    assert rl_loop.last_benchmarked({"generations": [{"generation": 1, "benchmark": None}]}) is None
+
+
+def test_train_start():
+    st = {"start": {"ckpt": "s.pt"}, "best": {"ckpt": "b2.pt"},
+          "generations": [{"generation": 1, "candidate": {"ckpt": "c1.pt"}, "best_after_ckpt": "s.pt"},
+                          {"generation": 2, "candidate": {"ckpt": "c2.pt"}, "best_after_ckpt": "c2.pt"}]}
+    cont, best = CFG, {**CFG, "train": {**CFG["train"], "from": "best"}}
+    assert rl_loop.train_start(cont, st, 1) == rl_loop.train_start(best, st, 1) == "s.pt"
+    assert rl_loop.train_start(cont, st, 2) == "c1.pt" and rl_loop.train_start(best, st, 2) == "s.pt"
+    assert rl_loop.train_start(cont, st, 3) == "c2.pt" and rl_loop.train_start(best, st, 3) == "c2.pt"
